@@ -19,6 +19,7 @@ pub mod cli;
 mod format;
 mod mask;
 pub mod problem;
+mod progress;
 mod search;
 mod state;
 
@@ -41,11 +42,27 @@ pub struct Options {
     pub threads: usize,
     /// Another seed gives another timetable. The same seed may too, because the search depends on the clock.
     pub seed: u64,
+    /// Puts the time into the mandatory rules, for schools where they are the hard part.
+    pub strict: bool,
+    /// Stops at the first valid timetable, without improving the optional rules. Only with [`Options::strict`].
+    pub first: bool,
+    /// How much of the strict search mends broken rules with chains of moves: 1 is usual, and 0 is none.
+    pub mend: f64,
+    /// Writes on the standard error how the strict search goes.
+    pub verbose: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { seconds: 60.0, threads: std::thread::available_parallelism().map_or(6, usize::from), seed: 1 }
+        Self {
+            seconds: 60.0,
+            threads: std::thread::available_parallelism().map_or(6, usize::from),
+            seed: 1,
+            strict: false,
+            first: false,
+            mend: 1.0,
+            verbose: false,
+        }
     }
 }
 
@@ -75,9 +92,32 @@ macro_rules! with_words {
 /// [`File::parse`] have neither.
 #[must_use]
 pub fn solve(problem: &Problem, options: &Options) -> Timetable {
+    solve_from(problem, options, &[])
+}
+
+/// Like [`solve`], but goes on from these starts, by event. Those that are not possible are not used.
+///
+/// # Panics
+///
+/// Like [`solve`].
+#[must_use]
+pub fn solve_from(problem: &Problem, options: &Options, known: &[Option<usize>]) -> Timetable {
     use search::search;
-    let lessons = with_words!(problem, search(problem, options));
+    let lessons = with_words!(problem, search(problem, options, known));
     judge(problem, lessons)
+}
+
+/// The starts that the rules of a problem leave open to only one time, by event. In a FET file with a timetable, that is
+/// the timetable.
+#[must_use]
+pub fn only_starts(problem: &Problem) -> Vec<Option<usize>> {
+    let only = |rules: &Vec<(problem::EventRule<problem::TimeList>, problem::Price)>| {
+        rules.iter().find_map(|(rule, price)| match rule {
+            problem::EventRule::StartsAt { times, .. } if price.mandatory && times.len() == 1 => Some(times[0]),
+            _ => None,
+        })
+    };
+    problem.event_rules.iter().map(only).collect()
 }
 
 /// The cost of a timetable, counted from the start.

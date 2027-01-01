@@ -1,7 +1,8 @@
 //! The changes that the search tries on a timetable.
 
-use super::{Searcher, Unit};
+use super::{HEATS, Searcher, Unit};
 use crate::problem::{GroupRule, MANDATORY};
+use crate::state::Sore;
 
 /// Longest chain of lessons that a swap of two times may move.
 const LONGEST_CHAIN: usize = 24;
@@ -17,6 +18,7 @@ pub(super) enum Move {
     Reassign,
     RetimeTwice,
     Eject,
+    Mend,
 }
 
 impl<const W: usize> Searcher<'_, W> {
@@ -33,6 +35,7 @@ impl<const W: usize> Searcher<'_, W> {
                 self.retime();
             }
             Move::Eject => self.eject(),
+            Move::Mend => self.mend(self.lane.depth),
         }
     }
 
@@ -62,11 +65,29 @@ impl<const W: usize> Searcher<'_, W> {
     }
 
     fn can_start(&self, unit: Unit, duration: u16, start: i16) -> bool {
-        self.plan.bundles[unit.bundle].starts[duration as usize].contains(&start)
+        self.plan.bundles[unit.bundle].can_start[duration as usize].get(start as usize).copied().unwrap_or(false)
     }
 
     /// A unit of some resource or event with a cost, if a few looks find one.
     pub(super) fn sore_unit(&mut self) -> Option<Unit> {
+        if self.state.sores() > 0 && self.random.below(4) > 0 {
+            // the list of broken rules finds one at once, even if it is the only one left
+            let sore = self.state.sore(self.random.below(self.state.sores()));
+            let bundle = match sore {
+                Sore::Resource(resource) => self.random.pick(&self.plan.bundles_of[resource]),
+                Sore::Event(event) => Some(self.plan.bundle_of[event]),
+                Sore::Group(group) => {
+                    self.random.pick(&self.state.rules.groups[group].events).map(|event| self.plan.bundle_of[event])
+                }
+            };
+            if let Some(bundle) = bundle.filter(|&bundle| !self.plan.bundles[bundle].fixed) {
+                let pieces = self.state.slots_of[self.plan.bundles[bundle].events[0]].len();
+                let unit = Unit { bundle, piece: self.random.below(pieces) };
+                if self.shape(unit).0 > 0 {
+                    return Some(unit);
+                }
+            }
+        }
         for _ in 0..12 {
             if self.random.below(4) > 0 {
                 let resource = self.random.below(self.state.busy.len());
@@ -104,7 +125,15 @@ impl<const W: usize> Searcher<'_, W> {
         {
             return Some(unit);
         }
-        let bundle = self.random.pick(&self.live)?;
+        let mut bundle = self.random.pick(&self.live)?;
+        if self.focus > 0.0 && self.random.unit() < self.focus {
+            for _ in 1..HEATS {
+                let other = self.random.pick(&self.live)?;
+                if self.heat[other] > self.heat[bundle] {
+                    bundle = other;
+                }
+            }
+        }
         let pieces = self.state.slots_of[self.plan.bundles[bundle].events[0]].len();
         (0..8).find_map(|_| {
             let unit = Unit { bundle, piece: self.random.below(pieces) };
@@ -163,6 +192,12 @@ impl<const W: usize> Searcher<'_, W> {
         }
     }
 
+    /// Whether two units are the same but for their times, so that swapping them changes nothing.
+    fn are_equal(&self, a: Unit, b: Unit) -> bool {
+        let class = |unit: Unit| self.plan.bundles[unit.bundle].class;
+        class(a) == class(b) && self.shape(a).0 == self.shape(b).0 && self.plan.open.is_empty()
+    }
+
     /// Swaps the times of two units that share a resource.
     fn swap(&mut self) {
         let Some(unit) = self.unit() else { return };
@@ -187,7 +222,7 @@ impl<const W: usize> Searcher<'_, W> {
             return;
         };
         let other = self.owner(other_slot);
-        if plan.bundles[other.bundle].fixed || other == unit {
+        if plan.bundles[other.bundle].fixed || other == unit || self.are_equal(unit, other) {
             return;
         }
         let (other_duration, other_start) = self.shape(other);
@@ -254,17 +289,18 @@ impl<const W: usize> Searcher<'_, W> {
                     continue;
                 }
                 chain.push(other);
-                if chain.len() > LONGEST_CHAIN {
+                // `other` is at `to`, so it goes where the one before comes from
+                if chain.len() > LONGEST_CHAIN || !self.can_start(other, duration, across(to)) {
                     return;
                 }
             }
             next += 1;
         }
+        if chain.len() == 2 && self.are_equal(chain[0], chain[1]) {
+            return;
+        }
         for &unit in &chain {
             let to = across(self.shape(unit).1);
-            if !self.can_start(unit, duration, to) {
-                return;
-            }
             self.put(unit, duration, to);
         }
         for unit in chain {
@@ -281,9 +317,16 @@ impl<const W: usize> Searcher<'_, W> {
             return;
         }
         let Some(target) = self.some_start(unit, duration) else { return };
-        let (start, duration) = (i32::from(start), i32::from(duration));
-        let length = duration + [0, 1, 1, 2][self.random.below(4)];
-        let first = start - self.random.below((length - duration) as usize + 1) as i32;
+        let length = i32::from(duration) + [0, 1, 1, 2][self.random.below(4)];
+        let before = self.random.below((length - i32::from(duration)) as usize + 1) as i32;
+        self.exchange(unit, target, length, before);
+    }
+
+    /// Swaps two stretches of time of this length, which begin so much before the unit and before its new time.
+    /// Whether it could.
+    pub(super) fn exchange(&mut self, unit: Unit, target: i16, length: i32, before: i32) -> bool {
+        let start = i32::from(self.shape(unit).1);
+        let first = start - before;
         let second = i32::from(target) - (start - first);
         let times = self.state.times as i32;
         if first < 0
@@ -292,7 +335,7 @@ impl<const W: usize> Searcher<'_, W> {
             || second + length > times
             || (first - second).abs() < length
         {
-            return;
+            return false;
         }
         let mut moved: Vec<(Unit, u16, i16)> = vec![];
         let mut waiting = vec![unit];
@@ -301,7 +344,7 @@ impl<const W: usize> Searcher<'_, W> {
                 continue;
             }
             if self.plan.bundles[unit.bundle].fixed || moved.len() > LARGEST_WINDOW {
-                return;
+                return false;
             }
             let (duration, start) = self.shape(unit);
             let (from, end) = (i32::from(start), i32::from(start) + i32::from(duration));
@@ -310,8 +353,11 @@ impl<const W: usize> Searcher<'_, W> {
             } else if from >= second && end <= second + length {
                 from - second + first
             } else {
-                return; // it is only partly inside
+                return false; // it is only partly inside
             };
+            if !self.can_start(unit, duration, to as i16) {
+                return false;
+            }
             moved.push((unit, duration, to as i16));
             let mut met = vec![];
             self.neighbours(unit, to as usize..to as usize + duration as usize, |slot| met.push(slot));
@@ -322,8 +368,8 @@ impl<const W: usize> Searcher<'_, W> {
                 }
             }
         }
-        if moved.iter().any(|&(unit, duration, to)| !self.can_start(unit, duration, to)) {
-            return;
+        if matches!(moved.as_slice(), [(a, ..), (b, ..)] if self.are_equal(*a, *b)) {
+            return false;
         }
         for &(unit, duration, to) in &moved {
             self.put(unit, duration, to);
@@ -331,6 +377,7 @@ impl<const W: usize> Searcher<'_, W> {
         for (unit, ..) in moved {
             self.refit(unit);
         }
+        true
     }
 
     /// Splits an event in another way.
@@ -529,6 +576,19 @@ impl<const W: usize> Searcher<'_, W> {
                             }
                             GroupRule::TwoADay { day_length } => days(*day_length) > 0,
                             GroupRule::SameStart => their_start == start,
+                            GroupRule::InARow { .. } => end == their_start || their_end == start,
+                            GroupRule::OrderInDay { day_length } => {
+                                let is_first = group.events[0] == event;
+                                days(*day_length) > 0 || if is_first { end <= their_start } else { their_end <= start }
+                            }
+                            GroupRule::DaysNear { day_length, max } => days(*day_length) <= *max,
+                            GroupRule::GapsBetween { day_length, min } => {
+                                days(*day_length) > 0 || end + min <= their_start || their_end + min <= start
+                            }
+                            GroupRule::SameStarting { day_length, hour: true } => {
+                                start % day_length == their_start % day_length
+                            }
+                            GroupRule::SameStarting { day_length, hour: false } => days(*day_length) == 0,
                             _ => true,
                         };
                         if !apart {

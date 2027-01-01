@@ -10,14 +10,28 @@ const MOST_PARTITIONS: usize = 4000;
 /// Events that always happen at the same times, and so move together.
 pub(super) struct Bundle {
     pub events: Vec<usize>,
-    /// Whether the problem already says when.
+    /// Whether it can only be at one time.
     pub fixed: bool,
+    /// Bundles of the same class can change places and nothing else changes.
+    pub class: usize,
     /// The durations of the lessons, in each way to split the events.
     pub splits: Vec<Vec<u16>>,
     /// Where a lesson can begin, by duration.
     pub starts: Vec<Vec<i16>>,
+    /// The same as a table, to look one up.
+    pub can_start: Vec<Vec<bool>>,
     /// How many places for resources one lesson fills.
     pub roles: usize,
+}
+
+impl Bundle {
+    /// When it begins, if it can only be at one time.
+    pub fn only_start(&self) -> Option<i16> {
+        match (self.fixed, self.splits.as_slice()) {
+            (true, [split]) if split.len() == 1 => self.starts[split[0] as usize].first().copied(),
+            _ => None,
+        }
+    }
 }
 
 /// A place whose resource the search chooses.
@@ -35,6 +49,8 @@ pub(super) struct Plan<const W: usize> {
     pub open_of: Vec<Vec<usize>>,
     /// When each resource can never be used.
     pub closed: Vec<Mask<W>>,
+    /// The bundles that always use each resource, or are counted by it.
+    pub bundles_of: Vec<Vec<usize>>,
 }
 
 impl<const W: usize> Plan<W> {
@@ -42,7 +58,23 @@ impl<const W: usize> Plan<W> {
     pub fn new(problem: &Problem, optional_links: bool) -> Self {
         let (groups, bundle_of) = linked_events(problem, optional_links);
         let closed: Vec<Mask<W>> = (0..problem.resources.len()).map(|r| closed_times(problem, r)).collect();
-        let bundles = groups.into_iter().map(|events| bundle(problem, events, &closed)).collect();
+        let mut bundles: Vec<Bundle> = groups.into_iter().map(|events| bundle(problem, events, &closed)).collect();
+        let mut bundles_of = vec![vec![]; problem.resources.len()];
+        for (b, bundle) in bundles.iter().enumerate() {
+            for resource in resources_of(problem, bundle) {
+                bundles_of[resource].push(b);
+            }
+        }
+        propagate(problem, &mut bundles, &bundle_of, &bundles_of);
+        for bundle in &mut bundles {
+            let table = |starts: &Vec<i16>| {
+                let mut table = vec![false; problem.times.len()];
+                starts.iter().for_each(|&start| table[start as usize] = true);
+                table
+            };
+            bundle.can_start = bundle.starts.iter().map(table).collect();
+        }
+        classify(problem, &mut bundles);
         let mut open = vec![];
         let mut open_of = vec![vec![]; problem.events.len()];
         for (e, event) in problem.events.iter().enumerate() {
@@ -54,7 +86,7 @@ impl<const W: usize> Plan<W> {
                 }
             }
         }
-        Self { bundles, bundle_of, open, open_of, closed }
+        Self { bundles, bundle_of, open, open_of, closed, bundles_of }
     }
 }
 
@@ -116,10 +148,125 @@ fn bundle<const W: usize>(problem: &Problem, events: Vec<usize>, closed: &[Mask<
     splits.truncate(MOST_SPLITS);
     Bundle {
         fixed,
+        class: 0,
+        can_start: vec![],
         splits: splits.into_iter().map(|(_, split)| split).collect(),
         starts: (0..=duration).map(|d| if d == 0 { vec![] } else { starts(problem, &events, d, closed) }).collect(),
         roles: events.iter().map(|&e| problem.events[e].roles.len()).sum(),
         events,
+    }
+}
+
+/// The resources that a bundle always uses or that count it, each once.
+fn resources_of(problem: &Problem, bundle: &Bundle) -> Vec<usize> {
+    let events = || bundle.events.iter().map(|&e| &problem.events[e]);
+    let fixed = events().flat_map(|event| &event.roles).filter_map(|role| role.fixed);
+    let mut all: Vec<usize> = fixed.chain(events().flat_map(|event| event.tracked.iter().copied())).collect();
+    all.sort_unstable();
+    all.dedup();
+    all
+}
+
+/// A bundle that can only be at one time never moves, and the others cannot be where they would clash with it or too
+/// near to it. This may leave only one time to others, and so on.
+fn propagate(problem: &Problem, bundles: &mut [Bundle], bundle_of: &[usize], bundles_of: &[Vec<usize>]) {
+    let alone: Vec<bool> = (problem.resource_rules.iter())
+        .map(|rules| rules.iter().any(|(rule, price)| *rule == ResourceRule::NoClashes && price.mandatory))
+        .collect();
+    let mut far = vec![vec![]; problem.events.len()];
+    for group in &problem.groups {
+        if let (GroupRule::DaysApart { day_length, min }, true) = (&group.rule, group.price.mandatory) {
+            for &event in &group.events {
+                far[event].push((&group.events, *day_length, *min));
+            }
+        }
+    }
+    /// Keeps the starts that pass, unless none does.
+    fn keep(bundle: &mut Bundle, passes: impl Fn(i16, i16) -> bool) {
+        for (duration, starts) in bundle.starts.iter_mut().enumerate() {
+            let kept: Vec<i16> = starts.iter().copied().filter(|&start| passes(start, duration as i16)).collect();
+            if !kept.is_empty() {
+                *starts = kept;
+            }
+        }
+    }
+    let mut done = vec![false; bundles.len()];
+    loop {
+        let only = |b: &Bundle| match b.splits.as_slice() {
+            [split] if split.len() == 1 && b.starts[split[0] as usize].len() == 1 => {
+                Some((split[0] as i16, b.starts[split[0] as usize][0]))
+            }
+            _ => None,
+        };
+        let next = (0..bundles.len()).filter(|&b| !done[b]).find_map(|b| only(&bundles[b]).map(|at| (b, at)));
+        let Some((b, (duration, start))) = next else { break };
+        done[b] = true;
+        bundles[b].fixed = true;
+        let end = start + duration;
+        for resource in resources_of(problem, &bundles[b]).into_iter().filter(|&r| alone[r]) {
+            for &other in bundles_of[resource].iter().filter(|&&other| other != b) {
+                if !bundles[other].fixed {
+                    keep(&mut bundles[other], |s, d| s >= end || s + d <= start);
+                }
+            }
+        }
+        for event in bundles[b].events.clone() {
+            for (events, day_length, min) in &far[event] {
+                let day = |start: i16| i64::from(start) / day_length;
+                for other in events.iter().map(|&e| bundle_of[e]).filter(|&other| other != b) {
+                    if !bundles[other].fixed {
+                        keep(&mut bundles[other], |s, _| (day(s) - day(start)).abs() >= *min);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Numbers the classes of bundles: the same people, rules and possible times.
+fn classify(problem: &Problem, bundles: &mut [Bundle]) {
+    let mut groups_of = vec![vec![]; problem.events.len()];
+    let mut special = vec![false; problem.events.len()];
+    for (g, group) in problem.groups.iter().enumerate() {
+        for &event in &group.events {
+            groups_of[event].push(g);
+            special[event] |= matches!(
+                group.rule,
+                GroupRule::Order { .. }
+                    | GroupRule::SameResource(_)
+                    | GroupRule::OrderInDay { .. }
+                    | GroupRule::InARow { ordered: true, .. }
+                    | GroupRule::People(..)
+                    | GroupRule::FewPlaces { .. }
+                    | GroupRule::SamePlaceInARow { .. }
+            );
+        }
+    }
+    for (rule, _) in problem.resource_rules.iter().flatten() {
+        if let ResourceRule::LastOfDay { event, .. } = rule {
+            special[*event] = true;
+        }
+        if let ResourceRule::Kinds { of_event, .. } = rule {
+            (0..special.len()).filter(|&e| of_event[e] != 0).for_each(|e| special[e] = true);
+        }
+    }
+    let mut classes = std::collections::HashMap::new();
+    for (b, bundle) in bundles.iter_mut().enumerate() {
+        let is_special = bundle
+            .events
+            .iter()
+            .any(|&e| special[e] || problem.events[e].roles.iter().any(|role| role.fixed.is_none()));
+        let mut events: Vec<String> = (bundle.events.iter())
+            .map(|&e| {
+                let event = &problem.events[e];
+                let who: Vec<_> = event.roles.iter().map(|role| (role.fixed, role.workload)).collect();
+                format!("{who:?} {:?} {:?} {:?}", event.tracked, groups_of[e], problem.event_rules[e])
+            })
+            .collect();
+        events.sort();
+        let key = (is_special.then_some(b), events, bundle.splits.clone(), bundle.starts.clone());
+        let next = classes.len();
+        bundle.class = *classes.entry(key).or_insert(next);
     }
 }
 

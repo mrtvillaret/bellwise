@@ -5,18 +5,24 @@
 //!    rest of the time.
 //! 3. **Repair.** Otherwise, and if some mandatory rule is still broken, the threads look only for a valid timetable.
 //! 4. **Polish.** The rest of the time improves the optional rules of the best timetables.
+//!
+//! With [`Options::strict`], for schools where the mandatory rules are the hard part, the second and the third are
+//! replaced by **striving**: annealing again and again only around the temperatures where the last mandatory rules get
+//! solved, with [`Move::Mend`] and with the best timetables shared by all threads.
 
+mod mend;
 mod moves;
 mod plan;
 mod random;
 mod rebuild;
 
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::Instant;
 
 use crate::Options;
 use crate::problem::{Lesson, MANDATORY, Problem};
-use crate::state::{Placed, Rules, State};
+use crate::state::{Placed, Rules, Sore, State};
 use moves::Move;
 use plan::Plan;
 use random::Random;
@@ -45,15 +51,17 @@ struct Lane {
     window: f64,
     /// How often it moves a broken unit and those in its way, while a mandatory rule is broken.
     eject: f64,
+    /// Longest chain of [`Move::Mend`].
+    depth: usize,
 }
 
 const LANES: [Lane; 6] = [
-    Lane { chain: 60, window: 0.5, eject: 0.0 },
-    Lane { chain: 22, window: 0.5, eject: 0.05 },
-    Lane { chain: 60, window: 0.8, eject: 0.0 },
-    Lane { chain: 150, window: 0.8, eject: 0.02 },
-    Lane { chain: 60, window: 0.5, eject: 0.0 },
-    Lane { chain: 22, window: 0.5, eject: 0.05 },
+    Lane { chain: 60, window: 0.5, eject: 0.0, depth: 6 },
+    Lane { chain: 22, window: 0.5, eject: 0.05, depth: 6 },
+    Lane { chain: 60, window: 0.8, eject: 0.0, depth: 6 },
+    Lane { chain: 150, window: 0.8, eject: 0.02, depth: 6 },
+    Lane { chain: 60, window: 0.5, eject: 0.0, depth: 6 },
+    Lane { chain: 22, window: 0.5, eject: 0.05, depth: 6 },
 ];
 /// The share of [`Lane::eject`] in the repair and after it.
 const REPAIR_EJECT: [f64; 6] = [0.0, 0.05, 0.02, 0.05, 0.1, 0.0];
@@ -70,6 +78,44 @@ const ANNEALING_REPAIR: [usize; 2] = [2, 4];
 const REPAIR_COOLING: [f64; 6] = [4.0, 6.0, 8.0, 5.0, 7.0, 10.0];
 /// Which of the best timetables each thread goes on from.
 const FROM: [usize; 6] = [0, 1, 2, 0, 1, 0];
+/// Striving ends here if no thread has a valid timetable, and its race is shorter.
+const STRICT_RACE_END: f64 = 0.05;
+const STRICT_END: f64 = 0.97;
+/// In striving, a broken mandatory rule weighs one, and an optional cost of one weighs this.
+const STRICT_OPTIONAL: f64 = 0.0004;
+/// The settings of striving that each thread has different.
+struct Strife {
+    /// First and last temperature.
+    hot: f64,
+    cold: f64,
+    /// How many annealings fit in the whole time.
+    rounds: f64,
+    /// How much weight a rule gains while it stays broken.
+    insistence: f64,
+    /// The moves tried by [`Move::Mend`], for each move of the others.
+    mend: f64,
+    depth: usize,
+    /// How often a move is about a unit that has had broken rules often.
+    focus: f64,
+}
+/// How many steps pass between two looks at which rules are broken, and how much of the older looks is kept.
+const LOOK: u64 = 1024;
+const LOOK_KEEP: f32 = 0.9995;
+/// A unit that has had broken rules often is the one with most of them, out of so many.
+const HEATS: usize = 6;
+const STRIFE: [Strife; 6] = [
+    Strife { hot: 0.30, cold: 0.09, rounds: 4.0, insistence: 0.0, mend: 0.5, depth: 6, focus: 0.3 },
+    Strife { hot: 0.20, cold: 0.10, rounds: 12.0, insistence: 0.1, mend: 1.0, depth: 10, focus: 0.5 },
+    Strife { hot: 0.25, cold: 0.08, rounds: 2.0, insistence: 0.0, mend: 0.2, depth: 4, focus: 0.0 },
+    Strife { hot: 0.16, cold: 0.10, rounds: 25.0, insistence: 0.2, mend: 1.0, depth: 6, focus: 0.5 },
+    Strife { hot: 0.25, cold: 0.10, rounds: 8.0, insistence: 0.05, mend: 0.5, depth: 8, focus: 0.2 },
+    Strife { hot: 0.18, cold: 0.12, rounds: 25.0, insistence: 0.1, mend: 2.0, depth: 15, focus: 0.6 },
+];
+/// How often a round of striving goes on from the thread's own timetable, and not from one of any thread.
+const OWN: f64 = 0.6;
+/// How often a worse timetable takes the place of the thread's own, so that it does not stay in one place.
+const FORGET: f64 = 0.3;
+
 /// First temperature of the polish, after a repair and without one.
 const POLISH_AFTER_REPAIR: [f64; 6] = [0.05, 0.1, 0.2, 0.3, 0.05, 0.5];
 const POLISH: [f64; 6] = [1.0, 0.1, 0.5, 1.0, 0.3, 1.0];
@@ -116,6 +162,14 @@ struct Searcher<'a, const W: usize> {
     /// How much weight a mandatory rule gains while it stays broken.
     insistence: f64,
     finish: Option<Finish<'a>>,
+    /// How many moves [`Move::Mend`] may try, for each move of the others, and how many it has tried.
+    mend_share: f64,
+    tries: u64,
+    /// How often a move is about a unit with much heat, and the heat of each bundle: its broken rules, the last ones more.
+    focus: f64,
+    heat: Vec<f32>,
+    /// Whether the weight of mandatory rules grows at the end of an annealing.
+    lifts: bool,
 }
 
 impl<'a, const W: usize> Searcher<'a, W> {
@@ -129,7 +183,7 @@ impl<'a, const W: usize> Searcher<'a, W> {
                 lessons.extend(bundle.splits[0].iter().map(|&duration| Placed {
                     event: e as u32,
                     duration,
-                    start: event.fixed_time.map_or(-1, |t| t as i16),
+                    start: event.fixed_time.map_or_else(|| bundle.only_start().unwrap_or(-1), |t| t as i16),
                     resources: event.roles.iter().map(|r| r.fixed.map_or(-1, |r| r as i32)).collect(),
                 }));
             }
@@ -148,6 +202,11 @@ impl<'a, const W: usize> Searcher<'a, W> {
             optional_weight: 1.0,
             insistence: 0.0,
             finish: None,
+            mend_share: 0.0,
+            tries: 0,
+            focus: 0.0,
+            heat: vec![0.0; plan.bundles.len()],
+            lifts: true,
         };
         searcher.construct();
         searcher
@@ -158,6 +217,7 @@ impl<'a, const W: usize> Searcher<'a, W> {
         self.state = State::new(self.state.rules, lessons);
         self.best = self.state.cost;
         self.best_lessons = self.state.placed();
+        crate::progress::tell(self.best, || self.best_lessons.iter().map(Lesson::from).collect());
     }
 
     fn value(&self) -> f64 {
@@ -169,6 +229,7 @@ impl<'a, const W: usize> Searcher<'a, W> {
         if self.state.cost < self.best {
             self.best = self.state.cost;
             self.best_lessons = self.state.placed();
+            crate::progress::tell(self.best, || self.best_lessons.iter().map(Lesson::from).collect());
         }
     }
 
@@ -298,6 +359,8 @@ impl<'a, const W: usize> Searcher<'a, W> {
         let weight = self.mandatory_weight;
         let mut value = self.value();
         let mut temperature = hot;
+        let mut others = 0u64;
+        self.tries = 0;
         for step in 0u64.. {
             if step % 128 == 0 {
                 let now = self.clock.seconds();
@@ -307,7 +370,7 @@ impl<'a, const W: usize> Searcher<'a, W> {
                 }
                 let progress = (now - from) / (self.end - from);
                 temperature = hot * (cold / hot).powf(progress);
-                if progress > LIFT_FROM && step % 8192 == 0 {
+                if self.lifts && progress > LIFT_FROM && step % 8192 == 0 {
                     let lift = LATE_LIFT * (progress - LIFT_FROM) / (1.0 - LIFT_FROM);
                     self.mandatory_weight = weight * (1.0 + lift);
                     value = self.value();
@@ -317,10 +380,17 @@ impl<'a, const W: usize> Searcher<'a, W> {
                 self.state.insist(self.insistence, 0.95);
                 value = self.value();
             }
+            if self.focus > 0.0 && step % LOOK == 0 {
+                self.look();
+            }
             let pick = self.random.below(total);
             let mut kind = shares.iter().find(|(share, _)| pick < *share).map_or(Move::Retime, |(_, kind)| *kind);
             if self.lane.eject > 0.0 && self.state.cost >= MANDATORY && self.random.unit() < self.lane.eject {
                 kind = Move::Eject;
+            }
+            others += 1;
+            if self.state.sores() > 0 && (self.tries as f64) < others as f64 * self.mend_share {
+                kind = Move::Mend;
             }
             self.state.begin();
             self.try_move(kind);
@@ -338,6 +408,26 @@ impl<'a, const W: usize> Searcher<'a, W> {
         }
     }
 
+    /// Warms the units of the rules that are broken now.
+    fn look(&mut self) {
+        self.heat.iter_mut().for_each(|heat| *heat *= LOOK_KEEP);
+        for i in 0..self.state.sores() {
+            match self.state.sore(i) {
+                Sore::Event(event) => self.heat[self.plan.bundle_of[event]] += 1.0,
+                Sore::Resource(resource) => {
+                    let bundles = &self.plan.bundles_of[resource];
+                    bundles.iter().for_each(|&bundle| self.heat[bundle] += 1.0 / bundles.len() as f32);
+                }
+                Sore::Group(group) => {
+                    let events = &self.state.rules.groups[group].events;
+                    for &event in events {
+                        self.heat[self.plan.bundle_of[event]] += 1.0 / events.len() as f32;
+                    }
+                }
+            }
+        }
+    }
+
     /// Looks only for a valid timetable, and tells the other threads if it finds one.
     fn repair(&mut self, lane: usize, finish: Finish<'a>) {
         self.finish = Some(finish);
@@ -350,6 +440,68 @@ impl<'a, const W: usize> Searcher<'a, W> {
         if self.best < MANDATORY {
             finish.valid.fetch_add(1, Relaxed);
         }
+    }
+
+    /// Anneals again and again from the timetables of all threads, until one is valid or the time is over.
+    fn strive(&mut self, lane: usize, finish: Finish<'a>, pool: &Mutex<Vec<Shared>>, verbose: bool) {
+        let strife = &STRIFE[lane % STRIFE.len()];
+        let (from, end) = (self.clock.seconds(), self.end);
+        self.finish = Some(finish);
+        self.mandatory_weight = 1.0;
+        self.optional_weight = STRICT_OPTIONAL;
+        self.insistence = strife.insistence;
+        self.mend_share *= strife.mend;
+        self.lane.depth = strife.depth;
+        self.focus = strife.focus;
+        self.lifts = false;
+        let round = ((end - from) / strife.rounds).max(1.0);
+        while !self.is_over(self.clock.seconds()) {
+            if let Some(start) = self.pick_shared(lane, pool) {
+                self.resume(&start);
+            }
+            let before = self.best / MANDATORY;
+            self.end = end.min(self.clock.seconds() + round);
+            self.anneal(strife.hot, strife.cold);
+            self.end = end;
+            // where this round ended is shared even if it is worse than where it began: it is another place
+            let (cost, lessons) = if self.best / MANDATORY < before {
+                (self.best, self.best_lessons.clone())
+            } else {
+                (self.state.cost, self.state.placed())
+            };
+            if verbose {
+                let errors = cost / MANDATORY;
+                eprintln!("{:7.0} s  thread {lane}: from {before} to {errors} broken rules", self.clock.seconds());
+            }
+            let forgets = self.random.unit() < FORGET;
+            if let Ok(mut pool) = pool.lock() {
+                // the one from before is only useful while it is the best
+                pool.retain(|shared| shared.lane.is_some() || shared.cost < cost);
+                let least = pool.iter().map(|shared| shared.cost).min().unwrap_or(i64::MAX);
+                match pool.iter_mut().find(|shared| shared.lane == Some(lane)) {
+                    Some(own) if cost <= own.cost || (forgets && own.cost > least) => {
+                        (own.cost, own.lessons) = (cost, lessons)
+                    }
+                    Some(_) => {}
+                    None => pool.push(Shared { cost, lessons, lane: Some(lane) }),
+                }
+            }
+            if self.best < MANDATORY {
+                finish.valid.fetch_add(1, Relaxed);
+                break;
+            }
+        }
+    }
+
+    fn pick_shared(&mut self, lane: usize, pool: &Mutex<Vec<Shared>>) -> Option<Vec<Placed>> {
+        let pool = pool.lock().ok()?;
+        let own = pool.iter().find(|shared| shared.lane == Some(lane));
+        let chosen = match own {
+            Some(own) if self.random.unit() < OWN => own,
+            _ if pool.is_empty() => return None,
+            _ => &pool[self.random.below(pool.len())],
+        };
+        Some(chosen.lessons.clone())
     }
 
     /// Rebuilds, and anneals for half a second when that leaves a rule broken.
@@ -375,6 +527,13 @@ struct Found {
     plan: usize,
 }
 
+/// A timetable that striving threads share: one for each thread, and one from before.
+struct Shared {
+    cost: i64,
+    lessons: Vec<Placed>,
+    lane: Option<usize>,
+}
+
 /// Runs one search per thread and returns the best first.
 fn in_threads(threads: usize, search: impl Fn(usize) -> Found + Sync) -> Vec<Found> {
     let mut found: Vec<Found> = std::thread::scope(|scope| {
@@ -387,7 +546,9 @@ fn in_threads(threads: usize, search: impl Fn(usize) -> Found + Sync) -> Vec<Fou
 }
 
 /// Searches for the best timetable.
-pub(crate) fn search<const W: usize>(problem: &Problem, options: &Options) -> Vec<Lesson> {
+///
+/// `known` may have starts to begin with, by event.
+pub(crate) fn search<const W: usize>(problem: &Problem, options: &Options, known: &[Option<usize>]) -> Vec<Lesson> {
     let clock = Clock(Instant::now());
     let rules = &Rules::<W>::new(problem);
     let plans = &[Plan::new(problem, false), Plan::new(problem, true)];
@@ -403,15 +564,33 @@ pub(crate) fn search<const W: usize>(problem: &Problem, options: &Options) -> Ve
         Found { cost: searcher.best, lessons: searcher.best_lessons, plan }
     };
 
+    // a timetable to go on from, if there is one
+    let begun = |lane: usize| {
+        let searcher = Searcher::new(rules, &plans[0], lane, seed(0, lane), clock, seconds);
+        let mut lessons = searcher.state.placed();
+        for lesson in &mut lessons {
+            let bundle = &plans[0].bundles[plans[0].bundle_of[lesson.event as usize]];
+            if let Some(start) = known.get(lesson.event as usize).copied().flatten().map(|start| start as i16)
+                && bundle.starts[lesson.duration as usize].contains(&start)
+            {
+                lesson.start = start;
+            }
+        }
+        Found { cost: State::new(rules, &lessons).cost, lessons, plan: 0 }
+    };
+    let race_end = if options.strict { STRICT_RACE_END } else { RACE_END };
+
     let race_scale = |lane: usize| {
         if same_plans { (RACE_SCALES[lane % 6], 0) } else { (RACE_SCALES_BY_PAIRS[lane % 6], lane & 1) }
     };
-    let race: Vec<(usize, Found)> = {
+    let race: Vec<(usize, Found)> = if known.iter().any(Option::is_some) {
+        vec![(0, begun(0))]
+    } else {
         let mut found: Vec<(usize, Found)> = std::thread::scope(|scope| {
             let handles: Vec<_> = (0..threads)
                 .map(|lane| {
                     let (scale, plan) = race_scale(lane);
-                    scope.spawn(move || (lane, fresh(1, lane, scale, plan, 1.0, seconds * RACE_END)))
+                    scope.spawn(move || (lane, fresh(1, lane, scale, plan, 1.0, seconds * race_end)))
                 })
                 .collect();
             handles.into_iter().filter_map(|handle| handle.join().ok()).collect()
@@ -424,7 +603,11 @@ pub(crate) fn search<const W: usize>(problem: &Problem, options: &Options) -> Ve
 
     let is_tight = first.cost >= MANDATORY;
     let main_end = if is_tight { seconds * MAIN_END } else { seconds };
-    let mut found = in_threads(threads, |lane| {
+    if options.verbose {
+        eprintln!("{:7.0} s  start: {} broken rules", clock.seconds(), first.cost / MANDATORY);
+    }
+    let is_strict = is_tight && options.strict;
+    let mut found = in_threads(if is_strict { 0 } else { threads }, |lane| {
         let i = lane % 6;
         let plan = if !same_plans && i == 3 { 1 - plan } else { plan };
         fresh(2, lane, scale * MAIN_SCALES[i], plan, MAIN_WEIGHTS[i], main_end)
@@ -434,7 +617,27 @@ pub(crate) fn search<const W: usize>(problem: &Problem, options: &Options) -> Ve
 
     if is_tight {
         let was_valid = found[0].cost < MANDATORY;
-        if !was_valid {
+        if is_strict {
+            let begun = Shared { cost: found[0].cost, lessons: found[0].lessons.clone(), lane: None };
+            let pool = &Mutex::new(vec![begun]);
+            let valid = &AtomicUsize::new(0);
+            let strive_plan = found[0].plan;
+            let strove = in_threads(threads, |lane| {
+                let end = seconds * if options.first { 1.0 } else { STRICT_END };
+                let mut searcher = Searcher::new(rules, &plans[strive_plan], lane, seed(5, lane), clock, end);
+                searcher.mend_share = options.mend;
+                searcher.strive(lane, Finish { valid, enough: 0.0 }, pool, options.verbose);
+                Found { cost: searcher.best, lessons: searcher.best_lessons, plan: strive_plan }
+            });
+            found.extend(strove);
+            if let Ok(mut pool) = pool.lock() {
+                found.extend(pool.drain(..).map(|s| Found { cost: s.cost, lessons: s.lessons, plan: strive_plan }));
+            }
+            found.sort_by_key(|f| f.cost);
+            if options.first {
+                return found[0].lessons.iter().map(Lesson::from).collect();
+            }
+        } else if !was_valid {
             let valid = &AtomicUsize::new(0);
             let finish = Finish { valid, enough: seconds * REPAIR_ENOUGH };
             let repaired = in_threads(threads, |lane| {
@@ -484,12 +687,25 @@ mod tests {
     /// After any moves, kept or undone, the cost is the same as counted from the start.
     #[test]
     fn the_cost_stays_right() {
-        const MOVES: [Move; 7] =
-            [Move::Retime, Move::Swap, Move::Chain, Move::Reshape, Move::Reassign, Move::RetimeTwice, Move::Eject];
-        for text in [SCHOOL, ARCHIVE] {
+        const MOVES: [Move; 8] = [
+            Move::Retime,
+            Move::Swap,
+            Move::Chain,
+            Move::Reshape,
+            Move::Reassign,
+            Move::RetimeTwice,
+            Move::Eject,
+            Move::Mend,
+        ];
+        // another file can be checked too, for its other kinds of rules
+        let more = std::env::var("BELLWISE_TEST_FILE").ok().map(|path| std::fs::read_to_string(path).unwrap());
+        for text in [Some(SCHOOL), Some(ARCHIVE), more.as_deref()].into_iter().flatten() {
             let problem = File::parse(text).unwrap().problem;
-            let rules = Rules::<1>::new(&problem);
-            let plan = Plan::new(&problem, false);
+            if problem.times.len() <= 64 { check::<1>(&problem) } else { check::<8>(&problem) }
+        }
+        fn check<const W: usize>(problem: &Problem) {
+            let rules = Rules::<W>::new(problem);
+            let plan = Plan::new(problem, false);
             let mut searcher = Searcher::new(&rules, &plan, 0, 7, Clock(Instant::now()), 60.0);
             for i in 0..20_000 {
                 searcher.state.begin();
@@ -499,8 +715,9 @@ mod tests {
                     searcher.state.undo();
                 }
                 if i % 100 < 2 {
-                    let counted = State::new(&rules, &searcher.state.placed()).cost;
+                    let counted = State::<W>::new(&rules, &searcher.state.placed()).cost;
                     assert_eq!(searcher.state.cost, counted, "move {i}, {before} before");
+                    searcher.state.check();
                 }
             }
         }

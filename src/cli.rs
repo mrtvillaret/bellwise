@@ -4,13 +4,14 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use crate::{Cost, File, Format, Lesson, Options, Problem, Timetable, judge, solve};
+use crate::{Cost, File, Format, Lesson, Options, Problem, Timetable, judge, only_starts, solve_from};
 
 const HELP: &str = "\
 bellwise finds school timetables. It reads the files of FET (.fet) and of the XHSTT archive (.xml).
 
 Usage:
   bellwise solve FILE [-o OUTPUT] [--seconds N] [--threads N] [--seed N] [--json]
+                      [--strict] [--first] [--from FILE] [--mend N] [--verbose]
   bellwise check FILE
   bellwise info FILE
 
@@ -24,6 +25,13 @@ Options:
   -s, --seconds N     how long to search (default: 60)
   -t, --threads N     how many searches at the same time (default: one for each core)
       --seed N        another number gives another timetable (default: 1)
+      --strict        put the time into the mandatory rules: for schools where no valid timetable is found
+      --first         with --strict, stop at the first valid timetable
+      --from FILE     with --strict, go on from the timetable of this FET file, even if it breaks rules
+      --mend N        with --strict, how much to mend broken rules with chains of moves (default: 1, none: 0)
+      --verbose       with --strict, write how it goes
+      --progress      write the broken mandatory rules of the best timetable, when they change and each minute
+      --keep N        write the best timetable of a .fet file each time it breaks fewer rules, from N down
       --json          print the result and every lesson as JSON
   -h, --help          this text
   -V, --version       the version
@@ -55,6 +63,8 @@ struct Command {
     output: Option<PathBuf>,
     options: Options,
     json: bool,
+    from: Option<PathBuf>,
+    keep: Option<i64>,
 }
 
 fn execute(arguments: Vec<String>, out: &mut impl Write) -> Result<u8, String> {
@@ -68,12 +78,24 @@ fn execute(arguments: Vec<String>, out: &mut impl Write) -> Result<u8, String> {
         return Ok(VALID);
     }
     let command = parse(arguments)?;
-    let bytes = std::fs::read(&command.file).map_err(|e| format!("{}: {e}", command.file.display()))?;
-    let file = File::parse(&String::from_utf8_lossy(&bytes)).map_err(|e| format!("{}: {e}", command.file.display()))?;
+    let read = |path: &Path| {
+        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        File::parse(&String::from_utf8_lossy(&bytes)).map_err(|e| format!("{}: {e}", path.display()))
+    };
+    let file = read(&command.file)?;
+    let known = match &command.from {
+        Some(path) => known_starts(&file.problem, &read(path)?.problem),
+        None => vec![],
+    };
     match command.name.as_str() {
         "solve" => {
             let start = Instant::now();
-            let timetable = solve(&file.problem, &command.options);
+            if let Some(most) = command.keep {
+                let text = std::fs::read(&command.file).map_err(|e| format!("{}: {e}", command.file.display()))?;
+                let output = command.output.clone().unwrap_or_else(|| default_output(&command.file));
+                crate::progress::keep(most, String::from_utf8_lossy(&text).into_owned(), &output);
+            }
+            let timetable = solve_from(&file.problem, &command.options, &known);
             let path = command.output.unwrap_or_else(|| default_output(&command.file));
             std::fs::write(&path, file.with_timetable(&timetable)).map_err(|e| format!("{}: {e}", path.display()))?;
             if command.json {
@@ -106,13 +128,23 @@ fn execute(arguments: Vec<String>, out: &mut impl Write) -> Result<u8, String> {
     }
 }
 
+/// The timetable of another file, by the events of this one.
+fn known_starts(problem: &Problem, other: &Problem) -> Vec<Option<usize>> {
+    let time = |t: usize| problem.times.iter().position(|name| *name == other.times[t]);
+    let starts: std::collections::HashMap<&str, Option<usize>> = (other.events.iter().zip(only_starts(other)))
+        .map(|(event, start)| (event.id.as_str(), start.and_then(time)))
+        .collect();
+    problem.events.iter().map(|event| starts.get(event.id.as_str()).copied().flatten()).collect()
+}
+
 fn parse(arguments: Vec<String>) -> Result<Command, String> {
     let mut arguments = arguments.into_iter();
     let name = arguments.next().unwrap_or_default();
     if !["solve", "check", "info"].contains(&name.as_str()) {
         return Err(format!("there is no command {name:?}. Try bellwise --help"));
     }
-    let (mut file, mut output, mut options, mut json) = (None, None, Options::default(), false);
+    let (mut file, mut output, mut options, mut json, mut from) = (None, None, Options::default(), false, None);
+    let mut keep = None;
     while let Some(argument) = arguments.next() {
         let mut value = || arguments.next().ok_or_else(|| format!("{argument} needs a value"));
         match argument.as_str() {
@@ -120,6 +152,13 @@ fn parse(arguments: Vec<String>) -> Result<Command, String> {
             "-s" | "--seconds" => options.seconds = number(&argument, &value()?)?,
             "-t" | "--threads" => options.threads = number(&argument, &value()?)?,
             "--json" => json = true,
+            "--keep" => keep = Some(number(&argument, &value()?)?),
+            "--progress" => crate::progress::watch(),
+            "--strict" => options.strict = true,
+            "--first" => options.first = true,
+            "--verbose" => options.verbose = true,
+            "--mend" => options.mend = number(&argument, &value()?)?,
+            "--from" => from = Some(PathBuf::from(value()?)),
             "--seed" => options.seed = number(&argument, &value()?)?,
             other if other.starts_with('-') => return Err(format!("there is no option {other}")),
             _ if file.is_some() => return Err("give one file at a time".into()),
@@ -129,7 +168,10 @@ fn parse(arguments: Vec<String>) -> Result<Command, String> {
     if !(options.seconds > 0.0 && options.seconds.is_finite()) || options.threads == 0 {
         return Err("--seconds and --threads must be more than zero".into());
     }
-    Ok(Command { name, file: file.ok_or("which file?")?, output, options, json })
+    if (options.first || from.is_some()) && !options.strict {
+        return Err("--first and --from need --strict".into());
+    }
+    Ok(Command { name, file: file.ok_or("which file?")?, output, options, json, from, keep })
 }
 
 fn number<T: std::str::FromStr>(option: &str, value: &str) -> Result<T, String> {

@@ -178,6 +178,14 @@ const RESOURCE: usize = 0;
 const EVENT: usize = 1;
 const GROUP: usize = 2;
 
+/// A mandatory rule that is broken: something of this kind, and its position.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Sore {
+    Resource(usize),
+    Event(usize),
+    Group(usize),
+}
+
 /// The resources, events and groups with a broken mandatory rule, to take one at random without searching.
 struct Broken {
     list: Vec<(u8, u32)>,
@@ -405,6 +413,25 @@ impl<'a, const W: usize> State<'a, W> {
 
     pub fn undo(&mut self) {
         self.undo_to(Mark { changes: 0, costs: 0, total: self.undo_total });
+    }
+
+    /// This moment. Only right after [`State::settle`] or [`State::begin`].
+    pub fn mark(&self) -> Mark {
+        Mark { changes: self.undo_changes.len(), costs: self.undo_costs.len(), total: (self.cost, self.bias) }
+    }
+
+    /// How many mandatory rules are broken now, counting each resource, event and group once.
+    pub fn sores(&self) -> usize {
+        self.broken.list.len()
+    }
+
+    pub fn sore(&self, at: usize) -> Sore {
+        let (what, item) = self.broken.list[at];
+        match what as usize {
+            RESOURCE => Sore::Resource(item as usize),
+            EVENT => Sore::Event(item as usize),
+            _ => Sore::Group(item as usize),
+        }
     }
 
     /// Goes back to a moment of this move.
@@ -988,5 +1015,22 @@ impl<'a, const W: usize> State<'a, W> {
             add(group.rule.name(), self.costs[GROUP][g]);
         }
         by_name.into_iter().map(|(name, cost)| (name, Cost::unpack(cost))).collect()
+    }
+}
+
+#[cfg(test)]
+impl<const W: usize> State<'_, W> {
+    /// Checks what is kept by differences against the same counted from the start.
+    pub fn check(&self) {
+        for (g, group) in self.rules.groups.iter().enumerate() {
+            let counted = group.price.of(self.group_deviation(&group.events, &group.rule));
+            assert_eq!(self.costs[GROUP][g], counted, "group {g}");
+        }
+        let broken: usize = self.costs.iter().flatten().filter(|&&cost| cost >= MANDATORY).count();
+        assert_eq!(self.broken.list.len(), broken);
+        for (at, &(what, item)) in self.broken.list.iter().enumerate() {
+            assert!(self.costs[what as usize][item as usize] >= MANDATORY);
+            assert_eq!(self.broken.position[what as usize][item as usize] as usize, at);
+        }
     }
 }

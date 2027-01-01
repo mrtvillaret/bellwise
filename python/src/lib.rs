@@ -60,7 +60,8 @@ mod _bellwise {
                 return Err(PyValueError::new_err("seconds must be more than zero"));
             }
             let default = Options::default();
-            let options = Options { seconds, seed, threads: if threads == 0 { default.threads } else { threads } };
+            let options =
+                Options { seconds, seed, threads: if threads == 0 { default.threads } else { threads }, ..default };
             let problem = &self.0.problem;
             let timetable = py.detach(|| bellwise::solve(problem, &options));
             let cost = |cost: bellwise::Cost| (cost.mandatory, cost.optional as f64 * problem.optional_unit);

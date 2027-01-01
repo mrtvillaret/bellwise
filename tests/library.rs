@@ -6,7 +6,7 @@ const SCHOOL: &str = include_str!("data/school.fet");
 const ARCHIVE: &str = include_str!("data/school.xml");
 
 fn quick() -> Options {
-    Options { seconds: 3.0, threads: 2, seed: 1 }
+    Options { seconds: 3.0, threads: 2, seed: 1, ..Options::default() }
 }
 
 /// A FET file with a week of two days of four hours, one class, two teachers, two rooms, and these rules.
@@ -250,7 +250,7 @@ fn lessons_with_a_fixed_time_never_move() {
         with_time(ARCHIVE.replace("</Events>\n<Constraints>", &format!("{extra}\n<Constraints>")), "Extra", "Tu1");
     let file = File::parse(&with_time(archive, "C2-Maths", "Mo2")).unwrap();
     let problem = &file.problem;
-    let timetable = solve(problem, &Options { seconds: 1.5, threads: 4, seed: 1 });
+    let timetable = solve(problem, &Options { seconds: 1.5, threads: 4, seed: 1, ..Options::default() });
     assert!(timetable.cost.mandatory > 0);
     for (e, event) in problem.events.iter().enumerate().filter(|(_, event)| event.fixed_time.is_some()) {
         let starts: Vec<_> = timetable.lessons.iter().filter(|l| l.event == e).map(|l| l.start).collect();

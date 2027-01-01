@@ -5,22 +5,25 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write;
+use std::sync::Arc;
 
 use roxmltree::Node;
 
 use super::{Error, Index, Result, child, children, elements, escape, number, raw, text};
 use crate::Timetable;
-use crate::problem::{Event, EventRule, Group, GroupRule, Price, Problem, ResourceRule, Role, Shape, TimeList};
+use crate::problem::{Event, EventRule, Group, GroupRule, Places, Price, Problem, ResourceRule, Role, Shape, TimeList};
 
 const STUDENTS: usize = 0;
 const TEACHERS: usize = 1;
 const ROOMS: usize = 2;
 const ROOM: &str = "room";
+/// Begins the name of the roles that are parts of a virtual room.
+const REAL: &str = "part of ";
 /// A limit that nothing reaches.
 const NO_LIMIT: i64 = 999;
 
 /// The rules about teachers and students that the reader knows, without who they are about.
-const PEOPLE_RULES: [&str; 7] = [
+const PEOPLE_RULES: [&str; 41] = [
     "MaxDaysPerWeek",
     "MinDaysPerWeek",
     "MaxGapsPerWeek",
@@ -28,6 +31,40 @@ const PEOPLE_RULES: [&str; 7] = [
     "MaxHoursDaily",
     "MinHoursDaily",
     "EarlyMaxBeginningsAtSecondHour",
+    "MaxAfternoonsPerWeek",
+    "MaxMorningsPerWeek",
+    "MinAfternoonsPerWeek",
+    "MinMorningsPerWeek",
+    "MaxRealDaysPerWeek",
+    "MinRealDaysPerWeek",
+    "MaxHoursContinuously",
+    "MaxHoursDailyRealDays",
+    "MinHoursDailyRealDays",
+    "MinHoursPerMorning",
+    "MaxGapsPerRealDay",
+    "MaxGapsPerWeekForRealDays",
+    "MaxZeroGapsPerAfternoon",
+    "AfternoonsEarlyMaxBeginningsAtSecondHour",
+    "MorningsEarlyMaxBeginningsAtSecondHour",
+    "IntervalMaxDaysPerWeek",
+    "MaxThreeConsecutiveDays",
+    "MaxSpanPerDay",
+    "MaxSpanPerRealDay",
+    "MinRestingHours",
+    "MinRestingHoursBetweenMorningAndAfternoon",
+    "MaxBuildingChangesPerDay",
+    "MaxBuildingChangesPerRealDay",
+    "MaxBuildingChangesPerWeek",
+    "MinGapsBetweenBuildingChanges",
+    "MaxRoomChangesPerDay",
+    "MaxRoomChangesPerRealDay",
+    "MaxRoomChangesPerWeek",
+    "MinGapsBetweenRoomChanges",
+    "ActivityTagMaxHoursDaily",
+    "ActivityTagMaxHoursContinuously",
+    "ActivityTagMaxHoursDailyRealDays",
+    "MaxActivityTagsPerDayFromSet",
+    "MaxTwoActivityTagsPerDayFromN1N2N3",
 ];
 
 /// The days and hours. In the modes of Morocco and Algeria each day of the file is a half-day.
@@ -86,10 +123,45 @@ impl Calendar {
         (0..self.days.len()).map(|day| self.day(day).collect()).collect()
     }
 
+    /// The times of each real day.
+    fn real_days(&self) -> Vec<TimeList> {
+        if self.half_days { self.each_day().chunks(2).map(<[_]>::concat).collect() } else { self.each_day() }
+    }
+
+    /// The runs of so many hours in a row.
+    fn windows(&self, size: usize) -> Vec<TimeList> {
+        let hours = self.hours.len();
+        (0..self.len()).filter(|t| t % hours + size <= hours).map(|t| (t..t + size).collect()).collect()
+    }
+
+    /// At most so many hours in a row. FET counts an optional rule once for each row that is too long, and the search
+    /// repairs a mandatory one better with a count by window.
+    fn hours_in_a_row(&self, max: i64, price: Price) -> ResourceRule<TimeList> {
+        if price.mandatory {
+            ResourceRule::BusyTimes { groups: self.windows(max as usize + 1), min: 0, max }
+        } else {
+            ResourceRule::LongRows { days: self.each_day(), max }
+        }
+    }
+
     /// Times in a real day.
     fn day_length(&self) -> i64 {
         (self.hours.len() * if self.half_days { 2 } else { 1 }) as i64
     }
+}
+
+/// At most so many hours on each of these days. An optional rule costs once for each day that is too long.
+fn hours_a_day(days: &[TimeList], max: i64, price: Price) -> Vec<(ResourceRule<TimeList>, Price)> {
+    let limit = |days: &[TimeList]| ResourceRule::BusyTimes { groups: days.to_vec(), min: 0, max };
+    if price.mandatory {
+        return vec![(limit(days), price)];
+    }
+    days.chunks(1).map(|day| (limit(day), Price { shape: Shape::Step, ..price })).collect()
+}
+
+/// Stands for the rooms or the buildings of the activities, until these are known.
+fn places_later(buildings: bool) -> Arc<Places> {
+    Arc::new(Places { of_resource: vec![i32::from(buildings)], ..Places::default() })
 }
 
 /// The first of two fields that is there.
@@ -183,7 +255,8 @@ impl Activity {
             subject: text(node, "Subject").to_owned(),
             tags: list("Activity_Tag"),
             students: sets.iter().flat_map(|set| students.members(set)).collect(),
-            people: number(node, "Number_Of_Students")
+            people: number(node, "Number_of_Students")
+                .or_else(|| number(node, "Number_Of_Students"))
                 .unwrap_or_else(|| sets.iter().filter_map(|set| students.size.get(set)).sum()),
             sets,
             id,
@@ -194,6 +267,8 @@ impl Activity {
 /// The rooms that an activity may have.
 #[derive(Clone, Default)]
 struct Rooms {
+    /// The real rooms for a virtual room, if they are already chosen.
+    real: Vec<usize>,
     /// It must be in one of each of these.
     required: Vec<BTreeSet<usize>>,
     preferred: Vec<(BTreeSet<usize>, Price)>,
@@ -245,6 +320,14 @@ struct Reader<'a, 'i> {
     /// Where each activity may begin.
     starts: Vec<BTreeSet<usize>>,
     activity_rooms: Vec<Rooms>,
+    /// The sets of real rooms of each virtual room: it takes one of each.
+    virtual_rooms: HashMap<usize, Vec<BTreeSet<usize>>>,
+    /// The building of each resource, or minus one.
+    buildings: Vec<i32>,
+    /// Times when each term is.
+    terms: Vec<TimeList>,
+    /// The counting resources of each activity.
+    tracked: Vec<Vec<usize>>,
     problem: Problem,
 }
 
@@ -289,7 +372,35 @@ pub(super) fn read(root: Node) -> Result<Problem> {
         resources,
         ..Problem::default()
     };
+    let mut buildings = vec![-1; count];
+    let mut virtual_rooms = HashMap::new();
+    let mut known: Vec<String> = vec![];
+    let room_index: HashMap<&str, usize> =
+        rooms.iter().enumerate().map(|(r, name)| (name.trim(), first_room + r)).collect();
+    for (r, room) in child(root, "Rooms_List").into_iter().flat_map(|l| children(l, "Room")).enumerate() {
+        let building = text(room, "Building");
+        if !building.is_empty() {
+            let at = known.iter().position(|b| b == building).unwrap_or_else(|| {
+                known.push(building.to_owned());
+                known.len() - 1
+            });
+            buildings[first_room + r] = at as i32;
+        }
+        if is_yes(room, "Virtual") {
+            let real = |set| texts(set, "Real_Room").filter_map(|name| room_index.get(name).copied()).collect();
+            virtual_rooms.insert(first_room + r, children(room, "Set_of_Real_Rooms").map(real).collect());
+        }
+    }
+    let in_term = number(root, "Number_of_Days_Per_Term").unwrap_or(0).max(0) as usize * calendar.hours.len();
+    let terms = if in_term == 0 {
+        vec![]
+    } else {
+        (0..calendar.len()).collect::<Vec<_>>().chunks(in_term).map(<[_]>::to_vec).collect()
+    };
     let mut reader = Reader {
+        virtual_rooms,
+        buildings,
+        terms,
         teachers: Index::new("teacher", &trimmed(&teachers)),
         rooms: Index::new("room", &trimmed(&rooms)),
         first_teacher,
@@ -300,6 +411,7 @@ pub(super) fn read(root: Node) -> Result<Problem> {
         closed: vec![BTreeSet::new(); count],
         starts: vec![],
         activity_rooms: vec![Rooms::default(); activities.len()],
+        tracked: vec![vec![]; activities.len()],
         calendar,
         students,
         activities,
@@ -311,8 +423,34 @@ pub(super) fn read(root: Node) -> Result<Problem> {
     for rule in reader.rules.clone() {
         reader.add_rule(rule);
     }
+    // FET keeps this limit with the teacher, and not as a rule
+    if text(root, "Mode") == "Block_Planning" {
+        reader.problem.ignored.push("the block planning mode".to_owned());
+    }
+    if reader.calendar.half_days {
+        for (t, node) in child(root, "Teachers_List").into_iter().flat_map(|l| children(l, "Teacher")).enumerate() {
+            let behavior = text(node, "Mornings_Afternoons_Behavior");
+            let max = match behavior.split(' ').next().unwrap_or("") {
+                "" | "Unrestricted" => continue,
+                "Exclusive" => 0,
+                "One" => 1,
+                "Two" => 2,
+                "Three" => 3,
+                "Four" => 4,
+                "Five" => 5,
+                _ => {
+                    reader.problem.ignored.push(format!("mornings and afternoons: {behavior}"));
+                    continue;
+                }
+            };
+            let days = reader.calendar.each_day().chunks(2).map(|two| (two[0].clone(), two[1].clone())).collect();
+            let rule = ResourceRule::BothHalves { days, max };
+            reader.problem.resource_rules[first_teacher + t].push((rule, Price::MANDATORY));
+        }
+    }
     reader.merge_students();
     reader.add_events(&capacity);
+    reader.settle_places();
     let Reader { mut problem, unit, .. } = reader;
     problem.optional_unit = unit as f64 / 10_000.0;
     problem.ignored.sort();
@@ -375,6 +513,13 @@ impl Reader<'_, '_> {
                 "ConstraintTeacherNotAvailableTimes" => (self.teacher(rule).into_iter().collect(), not_available()),
                 "ConstraintRoomNotAvailableTimes" => {
                     let room = self.rooms.find(text(rule, "Room")).map(|r| self.first_room + r);
+                    if weight(rule) < 100.0 {
+                        let times = not_available().into_iter().collect();
+                        if let (Some(room), Some(price)) = (room, self.price(rule)) {
+                            self.problem.resource_rules[room].push((ResourceRule::Unavailable(times), price));
+                        }
+                        continue;
+                    }
                     (room.into_iter().collect(), not_available())
                 }
                 "ConstraintStudentsSetNotAvailableTimes" => {
@@ -499,7 +644,8 @@ impl Reader<'_, '_> {
                 true
             }
             _ => {
-                self.add_preferred_times(kind, rule, price)
+                self.add_set_rule(kind, rule, price)
+                    || self.add_preferred_times(kind, rule, price)
                     || self.add_people_rule(kind, rule, price)
                     || self.add_rooms(kind, rule, price)
             }
@@ -529,6 +675,190 @@ impl Reader<'_, '_> {
             return;
         };
         self.problem.groups.push(Group { events, rule: same_day, price: Price::MANDATORY });
+    }
+
+    /// A resource that only counts when these activities are.
+    fn track(&mut self, name: &str, events: &[usize], rule: ResourceRule<TimeList>, price: Price) {
+        // the subgroups of a class often have the same activities: one is enough
+        for resource in self.first_room + self.rooms.0.len()..self.problem.resources.len() {
+            let (known, known_price) = &mut self.problem.resource_rules[resource][0];
+            if *known == rule
+                && (known_price.mandatory, known_price.shape) == (price.mandatory, price.shape)
+                && events.iter().all(|&e| self.tracked[e].contains(&resource))
+                && self.tracked.iter().filter(|tracked| tracked.contains(&resource)).count() == events.len()
+            {
+                if !price.mandatory {
+                    known_price.weight += price.weight;
+                }
+                return;
+            }
+        }
+        let resource = self.problem.resources.len();
+        self.problem.resources.push(name.to_owned());
+        self.problem.resource_rules.push(vec![(rule, price)]);
+        for &event in events {
+            self.tracked[event].push(resource);
+        }
+    }
+
+    /// Rules about sets of activities, and those about teachers that the other methods do not know.
+    fn add_set_rule(&mut self, kind: &str, rule: Node, price: Price) -> bool {
+        let field = |tag| number(rule, tag).unwrap_or(0);
+        let events = self.listed_activities(rule);
+        let single = events.iter().all(|&e| self.activities[e].duration == 1);
+        let (all, hours) = (self.calendar.len(), self.calendar.hours.len());
+        let days = self.calendar.each_day();
+        let windows = |size: usize| -> Vec<TimeList> {
+            (0..all).filter(|t| t % hours + size <= hours).map(|t| (t..t + size).collect()).collect()
+        };
+        let slots = || self.calendar.times(rule, "Selected_Time_Slot", "Selected_Day", "Selected_Hour");
+        match kind {
+            "ActivitiesMinSimultaneousInSelectedTimeSlots" => {
+                let least = field("Min_Number_of_Simultaneous_Activities");
+                let least = if is_yes(rule, "Allow_Empty_Slots") { -least } else { least };
+                let counts = slots().into_iter().map(|t| (vec![t], least, NO_LIMIT)).collect();
+                let rule = if single { GroupRule::Spread(counts) } else { GroupRule::Parallel(counts) };
+                self.problem.groups.push(Group { events, rule, price });
+            }
+            "ActivitiesMaxSimultaneousInSelectedTimeSlots" => {
+                let most = field("Max_Number_of_Simultaneous_Activities");
+                let counts = slots().into_iter().map(|t| (vec![t], 0, most)).collect();
+                let rule = if single { GroupRule::Spread(counts) } else { GroupRule::Parallel(counts) };
+                self.problem.groups.push(Group { events, rule, price });
+            }
+            // the count of FET is by pairs, but as counts by window the search repairs it better
+            "MinGapsBetweenActivities" if single && price.mandatory => {
+                let size = field("MinGaps") as usize + 1;
+                let rule = GroupRule::Spread(windows(size).into_iter().map(|w| (w, 0, 1)).collect());
+                self.problem.groups.push(Group { events, rule, price });
+            }
+            "MinGapsBetweenActivities" => {
+                let rule = GroupRule::GapsBetween { day_length: hours as i64, min: field("MinGaps") };
+                self.problem.groups.push(Group { events, rule, price });
+            }
+            "MaxDaysBetweenActivities" => {
+                let rule = GroupRule::DaysNear { day_length: self.calendar.day_length(), max: field("MaxDays") };
+                self.problem.groups.push(Group { events, rule, price });
+            }
+            "ActivitiesSameStartingDay" | "ActivitiesSameStartingHour" => {
+                let rule = GroupRule::SameStarting { day_length: hours as i64, hour: kind.ends_with("Hour") };
+                self.problem.groups.push(Group { events, rule, price });
+            }
+            "TwoActivitiesGrouped" | "ThreeActivitiesGrouped" | "TwoActivitiesOrderedIfSameDay" => {
+                let named = ["First_Activity_Id", "Second_Activity_Id", "Third_Activity_Id"]
+                    .iter()
+                    .filter(|tag| child(rule, tag).is_some());
+                let events: Vec<usize> =
+                    named.clone().filter_map(|tag| self.activity.get(text(rule, tag)).copied()).collect();
+                // with an activity that is not active FET leaves the rule out
+                if events.len() < 2 || events.len() != named.count() {
+                    return true;
+                }
+                let day_length = hours as i64;
+                let rule = if kind.ends_with("Grouped") {
+                    GroupRule::InARow { day_length, breaks: self.breaks.iter().copied().collect(), ordered: false }
+                } else {
+                    GroupRule::OrderInDay { day_length }
+                };
+                self.problem.groups.push(Group { events, rule, price });
+            }
+            "ActivitiesMaxTotalNumberOfStudentsInSelectedTimeSlots" => {
+                let people = events.iter().map(|&e| self.activities[e].people).collect();
+                let times = slots().into_iter().map(|t| vec![t]).collect();
+                let rule = GroupRule::People(times, field("Max_Total_Number_of_Students"), people);
+                self.problem.groups.push(Group { events, rule, price });
+            }
+            "ActivitiesOccupyMinTimeSlotsFromSelection" => {
+                let min = field("Min_Number_of_Occupied_Time_Slots");
+                let groups = slots().into_iter().map(|t| vec![t]).collect();
+                self.track("occupied times", &events, ResourceRule::BusyGroups { groups, min, max: NO_LIMIT }, price);
+            }
+            "ActivitiesMaxInATerm" if !self.terms.is_empty() => {
+                let max = field("Max_Number_of_Activities_in_A_Term");
+                let rule = GroupRule::Spread(self.terms.iter().map(|term| (term.clone(), 0, max)).collect());
+                self.problem.groups.push(Group { events, rule, price });
+            }
+            "ActivitiesOccupyMaxTerms" if !self.terms.is_empty() => {
+                let max = field("Max_Number_of_Occupied_Terms");
+                let groups = self.terms.clone();
+                self.track("terms", &events, ResourceRule::BusyGroups { groups, min: 0, max }, price);
+            }
+            "ActivitiesOccupyMaxDifferentRooms" => {
+                let rule =
+                    GroupRule::FewPlaces { max: field("Max_Number_of_Different_Rooms"), places: places_later(false) };
+                self.problem.groups.push(Group { events, rule, price: Price { shape: Shape::Step, ..price } });
+            }
+            "ActivitiesSameRoomIfConsecutive" => {
+                let rule = GroupRule::SamePlaceInARow { day_length: hours as i64, places: places_later(false) };
+                self.problem.groups.push(Group { events, rule, price });
+            }
+            "RoomMaxActivityTagsPerDayFromSet" | "RoomsMaxActivityTagsPerDayFromSet" => {
+                let rooms: Vec<usize> = if kind.starts_with("Rooms") {
+                    (self.first_room..self.first_room + self.rooms.0.len()).collect()
+                } else {
+                    self.rooms.find(text(rule, "Room")).map(|r| self.first_room + r).into_iter().collect()
+                };
+                let kinds = self.kinds(rule);
+                for room in rooms {
+                    let max = field("Maximum_Allowed_Activity_Tags");
+                    let rule = ResourceRule::Kinds { days: days.clone(), max, of_event: kinds.clone() };
+                    self.problem.resource_rules[room].push((rule, price));
+                }
+            }
+            "ActivitiesNotOverlapping" => self.track("not overlapping", &events, ResourceRule::NoClashes, price),
+            "TwoActivitiesConsecutive" | "TwoActivitiesOrdered" => {
+                let find = |tag| self.activity.get(text(rule, tag)).copied();
+                if let (Some(a), Some(b)) = (find("First_Activity_Id"), find("Second_Activity_Id")) {
+                    // FET counts whether the order is wrong, not by how much; the distance guides the search
+                    let shape = if price.mandatory { price.shape } else { Shape::Step };
+                    let price = Price { shape, ..price };
+                    let rule = if kind == "TwoActivitiesConsecutive" {
+                        let breaks = self.breaks.iter().copied().collect();
+                        GroupRule::InARow { day_length: hours as i64, breaks, ordered: true }
+                    } else {
+                        GroupRule::Order { min: 0, max: NO_LIMIT }
+                    };
+                    self.problem.groups.push(Group { events: vec![a, b], rule, price });
+                }
+            }
+            "ActivitiesOccupyMaxTimeSlotsFromSelection" => {
+                let max = field("Max_Number_of_Occupied_Time_Slots");
+                let groups = vec![slots().into_iter().collect()];
+                self.track("occupied times", &events, ResourceRule::BusyTimes { groups, min: 0, max }, price);
+            }
+            "TeacherIntervalMaxDaysPerWeek" => {
+                let Some(who) = self.teacher(rule) else { return true };
+                let at = |tag| self.calendar.hours.iter().position(|h| h == text(rule, tag));
+                let (from, to) = (at("Interval_Start_Hour").unwrap_or(0), at("Interval_End_Hour").unwrap_or(hours));
+                let groups = (0..days.len()).map(|d| (d * hours + from..d * hours + to).collect()).collect();
+                let max = field("Max_Days_Per_Week");
+                self.problem.resource_rules[who].push((ResourceRule::BusyGroups { groups, min: 0, max }, price));
+            }
+            "TeacherPairOfMutuallyExclusiveTimeSlots" => {
+                let Some(who) = self.teacher(rule) else { return true };
+                let slot = |tag| {
+                    child(rule, tag).and_then(|n| {
+                        self.calendar.time(either(n, "Preferred_Day", "Day"), either(n, "Preferred_Hour", "Hour"))
+                    })
+                };
+                let (Some(a), Some(b)) = (slot("First_Time_Slot"), slot("Second_Time_Slot")) else { return false };
+                let groups = vec![vec![a], vec![b]];
+                self.problem.resource_rules[who].push((ResourceRule::BusyGroups { groups, min: 0, max: 1 }, price));
+            }
+            "StudentsSetActivityTagMinHoursDaily" => {
+                let members = self.students.members(text(rule, "Students"));
+                let tag = text(rule, "Activity_Tag");
+                for who in members {
+                    let of = |a: &Activity| a.students.contains(&who) && a.tags.iter().any(|t| t == tag);
+                    let events: Vec<usize> = (0..self.activities.len()).filter(|&e| of(&self.activities[e])).collect();
+                    let min = field("Minimum_Hours_Daily");
+                    let rule = ResourceRule::BusyTimes { groups: days.clone(), min, max: NO_LIMIT };
+                    self.track("tag hours a day", &events, rule, price);
+                }
+            }
+            _ => return false,
+        }
+        true
     }
 
     fn add_preferred_times(&mut self, kind: &str, rule: Node, price: Price) -> bool {
@@ -572,6 +902,58 @@ impl Reader<'_, '_> {
         true
     }
 
+    /// Which of the tags of a rule each activity has, one bit for each.
+    fn kinds(&self, rule: Node) -> Arc<Vec<u64>> {
+        let mut tags: Vec<&str> = texts(rule, "Activity_Tag").collect();
+        if tags.is_empty() {
+            tags = vec!["N1", "N2", "N3"];
+        }
+        let of = |a: &Activity| {
+            let has = |tag: &&str| a.tags.iter().any(|t| t == tag);
+            tags.iter()
+                .enumerate()
+                .filter(|(_, tag)| has(tag))
+                .map(|(i, _)| 1 << (i % 64))
+                .fold(0, |all, bit| all | bit)
+        };
+        Arc::new(self.activities.iter().map(of).collect())
+    }
+
+    /// Where each activity is, now that the rooms of the activities are known.
+    fn settle_places(&mut self) {
+        let count = self.problem.resources.len();
+        let role = |e: usize| self.problem.events[e].roles.iter().position(|role| role.kind == ROOMS);
+        let events = 0..self.problem.events.len();
+        let role: Vec<Option<usize>> = events.clone().map(role).collect();
+        let whole = events.map(|e| {
+            let name = &self.problem.events[e].roles[role[e]?].name;
+            let name = name.strip_prefix(REAL)?;
+            (self.first_room..self.first_room + self.rooms.0.len()).find(|&r| self.problem.resources[r] == name)
+        });
+        let whole: Vec<Option<usize>> = whole.collect();
+        let place = |of_resource: Vec<i32>| {
+            let fixed = whole.iter().map(|room| room.map(|room| of_resource[room])).collect();
+            Arc::new(Places { of_resource, role: role.clone(), fixed })
+        };
+        let rooms = place((0..count as i32).collect());
+        let mut buildings = self.buildings.clone();
+        buildings.resize(count, -1);
+        let buildings = place(buildings);
+        let settle = |places: &mut Arc<Places>| {
+            *places = if places.of_resource == [1] { buildings.clone() } else { rooms.clone() };
+        };
+        for (rule, _) in self.problem.resource_rules.iter_mut().flatten() {
+            if let ResourceRule::Moves { places, .. } | ResourceRule::MoveGaps { places, .. } = rule {
+                settle(places);
+            }
+        }
+        for group in &mut self.problem.groups {
+            if let GroupRule::FewPlaces { places, .. } | GroupRule::SamePlaceInARow { places, .. } = &mut group.rule {
+                settle(places);
+            }
+        }
+    }
+
     fn add_people_rule(&mut self, kind: &str, rule: Node, price: Price) -> bool {
         let prefix = ["Teachers", "Teacher", "StudentsSet", "Students"].iter().find(|who| kind.starts_with(**who));
         let Some(name) = prefix.map(|who| &kind[who.len()..]).filter(|name| PEOPLE_RULES.contains(name)) else {
@@ -579,6 +961,15 @@ impl Reader<'_, '_> {
         };
         let field = |tag| number(rule, tag).unwrap_or(0);
         let days = self.calendar.each_day();
+        let halves =
+            |odd: usize| days.iter().enumerate().filter(move |(d, _)| d % 2 == odd).map(|(_, day)| day.clone());
+        let half_day = ["Morning", "Afternoon", "RealDay", "ThreeConsecutive"].iter().any(|part| name.contains(part));
+        if half_day && !self.calendar.half_days {
+            return false;
+        }
+        let hours = self.calendar.hours.len();
+        let spare = i64::from(is_yes(rule, "Allow_One_Day_Exception_of_Plus_One"));
+        let step = Price { shape: if price.mandatory { price.shape } else { Shape::Step }, ..price };
         for who in self.people(kind, rule) {
             let open = self.open_days(who);
             let mut rules = vec![];
@@ -592,6 +983,157 @@ impl Reader<'_, '_> {
                     rules.push((ResourceRule::BusyGroups { groups: days.clone(), min, max: NO_LIMIT }, price));
                 }
                 "MaxGapsPerWeek" => rules.push((ResourceRule::Gaps { days: open, max: field("Max_Gaps") }, price)),
+                "MaxAfternoonsPerWeek" | "MaxMorningsPerWeek" => {
+                    let is_afternoon = name.contains("Afternoon");
+                    let max = field(if is_afternoon { "Max_Afternoons_Per_Week" } else { "Max_Mornings_Per_Week" });
+                    let groups = halves(usize::from(is_afternoon)).collect();
+                    rules.push((ResourceRule::BusyGroups { groups, min: 0, max }, price));
+                }
+                "MinAfternoonsPerWeek" | "MinMorningsPerWeek" => {
+                    let is_afternoon = name.contains("Afternoon");
+                    let min = {
+                        // the rules of teachers and of students name the same field differently
+                        let names = if is_afternoon {
+                            ["Minimum_Afternoons_Per_Week", "Min_Afternoons_Per_Week"]
+                        } else {
+                            ["Minimum_Mornings_Per_Week", "Min_Mornings_Per_Week"]
+                        };
+                        names.into_iter().map(field).max().unwrap_or(0)
+                    };
+                    let groups = halves(usize::from(is_afternoon)).collect();
+                    rules.push((ResourceRule::BusyGroups { groups, min, max: NO_LIMIT }, price));
+                }
+                "MaxRealDaysPerWeek" => {
+                    let (groups, max) = (self.calendar.real_days(), field("Max_Days_Per_Week"));
+                    rules.push((ResourceRule::BusyGroups { groups, min: 0, max }, price));
+                }
+                "MinRealDaysPerWeek" => {
+                    let (groups, min) = (self.calendar.real_days(), field("Minimum_Days_Per_Week"));
+                    rules.push((ResourceRule::BusyGroups { groups, min, max: NO_LIMIT }, price));
+                }
+                "MaxHoursContinuously" => {
+                    rules.push((self.calendar.hours_in_a_row(field("Maximum_Hours_Continuously"), price), price));
+                }
+                "MaxHoursDailyRealDays" | "MinHoursDailyRealDays" => {
+                    let (min, max) = if name.starts_with("Max") {
+                        (0, field("Maximum_Hours_Daily"))
+                    } else {
+                        (field("Minimum_Hours_Daily"), NO_LIMIT)
+                    };
+                    let real = self.calendar.real_days();
+                    let limit = |day: &TimeList| ResourceRule::BusyTimes { groups: vec![day.clone()], min, max };
+                    rules.extend(real.iter().map(|day| (limit(day), step)));
+                    if min > 0 && text(rule, "Allow_Empty_Days") == "false" {
+                        let all = real.len() as i64;
+                        rules.push((ResourceRule::BusyGroups { groups: real, min: all, max: all }, price));
+                    }
+                }
+                "MinHoursPerMorning" => {
+                    let groups: Vec<TimeList> = halves(0).collect();
+                    let min = field("Minimum_Hours_Per_Morning");
+                    rules.push((ResourceRule::BusyTimes { groups: groups.clone(), min, max: NO_LIMIT }, price));
+                    if !is_yes(rule, "Allow_Empty_Mornings") {
+                        let all = groups.len() as i64;
+                        rules.push((ResourceRule::BusyGroups { groups, min: all, max: all }, price));
+                    }
+                }
+                "MaxGapsPerRealDay" => {
+                    let days = open.chunks(2).map(<[_]>::concat).collect();
+                    rules.push((ResourceRule::DailyGaps { days, max: field("Max_Gaps"), spare }, price));
+                }
+                "MaxGapsPerWeekForRealDays" => {
+                    let days = open.chunks(2).map(<[_]>::concat).collect();
+                    rules.push((ResourceRule::Gaps { days, max: field("Max_Gaps") }, price));
+                }
+                "MaxZeroGapsPerAfternoon" => {
+                    let days = open.into_iter().skip(1).step_by(2).collect();
+                    rules.push((ResourceRule::Gaps { days, max: 0 }, price));
+                }
+                "AfternoonsEarlyMaxBeginningsAtSecondHour" | "MorningsEarlyMaxBeginningsAtSecondHour" => {
+                    let days = open.into_iter().skip(usize::from(name.starts_with('A'))).step_by(2).collect();
+                    rules.push((ResourceRule::LateStarts { days, max: field("Max_Beginnings_At_Second_Hour") }, price));
+                }
+                "IntervalMaxDaysPerWeek" => {
+                    let at = |tag| self.calendar.hours.iter().position(|h| h == text(rule, tag));
+                    let (from, to) = (at("Interval_Start_Hour").unwrap_or(0), at("Interval_End_Hour").unwrap_or(hours));
+                    let groups = days.iter().map(|day| day[from..to].to_vec()).collect();
+                    let max = field("Max_Days_Per_Week");
+                    rules.push((ResourceRule::BusyGroups { groups, min: 0, max }, price));
+                }
+                "MaxThreeConsecutiveDays" => {
+                    let exception = is_yes(rule, "Allow_Afternoon_Morning_Afternoon_Morning_Exception");
+                    for (_, four) in days.windows(4).enumerate().filter(|(d, _)| d % 2 == 0 || !exception) {
+                        rules.push((ResourceRule::BusyGroups { groups: four.to_vec(), min: 0, max: 3 }, price));
+                    }
+                }
+                "MaxSpanPerDay" | "MaxSpanPerRealDay" => {
+                    let days = if name.ends_with("RealDay") { self.calendar.real_days() } else { days.clone() };
+                    rules.push((ResourceRule::Span { days, max: field("Max_Span"), spare }, price));
+                }
+                "MinRestingHours" | "MinRestingHoursBetweenMorningAndAfternoon" => {
+                    let min = field("Minimum_Resting_Hours");
+                    let mut nights: Vec<_> = days.windows(2).map(|two| (two[0].clone(), two[1].clone())).collect();
+                    if name != "MinRestingHours" {
+                        nights = nights.into_iter().step_by(2).collect();
+                    } else if is_yes(rule, "Circular") {
+                        nights.push((days[days.len() - 1].clone(), days[0].clone()));
+                    }
+                    rules.push((ResourceRule::Rest { nights, min }, price));
+                }
+                _ if name.contains("BuildingChanges") || name.contains("RoomChanges") => {
+                    let is_building = name.contains("Building");
+                    let what = if is_building { "Building" } else { "Room" };
+                    let places = places_later(is_building);
+                    if name.starts_with("MinGaps") {
+                        let min = number(rule, &format!("Min_Gaps_Between_{what}_Changes")).unwrap_or(0);
+                        rules.push((ResourceRule::MoveGaps { days: days.clone(), min, places }, price));
+                    } else if name.ends_with("Week") {
+                        let max = number(rule, &format!("Max_{what}_Changes_Per_Week")).unwrap_or(0);
+                        rules.push((ResourceRule::Moves { days: days.clone(), max, places }, price));
+                    } else {
+                        let real = name.ends_with("RealDay");
+                        let max = number(rule, &format!("Max_{what}_Changes_Per_Day")).unwrap_or(0);
+                        for day in if real { self.calendar.real_days() } else { days.clone() } {
+                            let rule = ResourceRule::Moves { days: vec![day], max, places: places.clone() };
+                            rules.push((rule, price));
+                        }
+                    }
+                }
+                "ActivityTagMaxHoursDaily" | "ActivityTagMaxHoursContinuously" | "ActivityTagMaxHoursDailyRealDays" => {
+                    let tag = either(rule, "Activity_Tag_Name", "Activity_Tag");
+                    let max = field(if name.ends_with("Continuously") {
+                        "Maximum_Hours_Continuously"
+                    } else {
+                        "Maximum_Hours_Daily"
+                    });
+                    let real = self.calendar.real_days();
+                    let limits = match name {
+                        "ActivityTagMaxHoursDaily" => hours_a_day(&days, max, price),
+                        "ActivityTagMaxHoursDailyRealDays" => hours_a_day(&real, max, price),
+                        _ => vec![(self.calendar.hours_in_a_row(max, price), price)],
+                    };
+                    let is_there = |a: &Activity| {
+                        a.students.contains(&who)
+                            || a.teachers
+                                .iter()
+                                .any(|t| self.teachers.find(t).is_some_and(|t| self.first_teacher + t == who))
+                    };
+                    let of = |a: &Activity| a.tags.iter().any(|t| t == tag) && is_there(a);
+                    let events: Vec<usize> = (0..self.activities.len()).filter(|&e| of(&self.activities[e])).collect();
+                    if events.iter().map(|&e| self.activities[e].duration as i64).sum::<i64>() > max {
+                        for (limit, price) in limits {
+                            self.track("tag hours", &events, limit, price);
+                        }
+                    }
+                    continue;
+                }
+                "MaxActivityTagsPerDayFromSet" | "MaxTwoActivityTagsPerDayFromN1N2N3" => {
+                    let max = if name.ends_with("N3") { 2 } else { field("Maximum_Allowed_Activity_Tags") };
+                    rules.push((ResourceRule::Kinds { days: days.clone(), max, of_event: self.kinds(rule) }, price));
+                }
+                "MaxGapsPerDay" if spare > 0 => {
+                    rules.push((ResourceRule::DailyGaps { days: open, max: field("Max_Gaps"), spare }, price));
+                }
                 "MaxGapsPerDay" => {
                     let gaps = |day| (ResourceRule::Gaps { days: vec![day], max: field("Max_Gaps") }, price);
                     rules.extend(open.into_iter().map(gaps));
@@ -607,9 +1149,12 @@ impl Reader<'_, '_> {
                     let min = field("Minimum_Hours_Daily");
                     rules.push((ResourceRule::BusyTimes { groups: days.clone(), min, max: NO_LIMIT }, price));
                     if !(is_yes(rule, "Allow_Empty_Days") || text(rule, "Allow_Empty_Days").is_empty()) {
-                        let all = days.len() as i64;
-                        let every_day = ResourceRule::BusyGroups { groups: days.clone(), min: all, max: all };
-                        rules.push((every_day, Price { weight: price.weight * min, ..price }));
+                        // with half-days FET asks for some lesson on each real day
+                        let real = self.calendar.real_days();
+                        let all = real.len() as i64;
+                        let weight = if self.calendar.half_days { price.weight } else { price.weight * min };
+                        let every_day = ResourceRule::BusyGroups { groups: real, min: all, max: all };
+                        rules.push((every_day, Price { weight, ..price }));
                     }
                 }
                 _ => {
@@ -644,6 +1189,8 @@ impl Reader<'_, '_> {
         let names = texts(rule, "Room").chain(texts(rule, "Preferred_Room"));
         let rooms: BTreeSet<usize> =
             names.filter_map(|name| self.rooms.find(name)).map(|r| self.first_room + r).collect();
+        let real: Vec<usize> =
+            texts(rule, "Real_Room").filter_map(|name| self.rooms.find(name)).map(|r| self.first_room + r).collect();
         for (activity, wanted) in self.activities.iter().zip(&mut self.activity_rooms) {
             if !applies(activity) {
                 continue;
@@ -652,6 +1199,9 @@ impl Reader<'_, '_> {
                 wanted.home.push((rooms.clone(), price));
             } else if price.mandatory {
                 wanted.required.push(rooms.clone());
+                if !real.is_empty() {
+                    wanted.real.clone_from(&real);
+                }
             } else {
                 wanted.preferred.push((rooms.clone(), price));
             }
@@ -680,6 +1230,34 @@ impl Reader<'_, '_> {
                 let mut allowed = intersection(required.iter())
                     .unwrap_or_else(|| preferred.iter().flat_map(|(rooms, _)| rooms).copied().collect());
                 allowed.retain(|room| capacity[room - self.first_room] >= activity.people);
+                let is_virtual = |room: &usize| self.virtual_rooms.contains_key(room);
+                let virtual_room = allowed.iter().copied().find(is_virtual);
+                allowed.retain(|room| !is_virtual(room));
+                if let (Some(room), true, false) = (virtual_room, allowed.is_empty(), required.is_empty()) {
+                    // one role for each of its sets of real rooms
+                    let real = &self.activity_rooms[e].real;
+                    for (i, set) in self.virtual_rooms[&room].iter().enumerate() {
+                        let name = format!("{REAL}{}", self.problem.resources[room]);
+                        let role_at = roles.len();
+                        if let Some(&room) = real.get(i) {
+                            roles.push(role(&name, ROOMS, Some(room)));
+                            continue;
+                        }
+                        roles.push(role(&name, ROOMS, None));
+                        let flags = (0..self.closed.len()).map(|r| set.contains(&r)).collect();
+                        rules.push((EventRule::Prefers { role: role_at, allowed: flags }, Price::MANDATORY));
+                        rules.push((EventRule::NeedsResource { role: role_at }, Price::MANDATORY));
+                    }
+                    let (duration, tracked) = (activity.duration, self.tracked[e].clone());
+                    self.problem.events.push(Event {
+                        id: activity.id.clone(),
+                        duration,
+                        fixed_time: None,
+                        roles,
+                        tracked,
+                    });
+                    continue;
+                }
                 let position = roles.len();
                 let flags = |rooms: &BTreeSet<usize>| (0..self.closed.len()).map(|r| rooms.contains(&r)).collect();
                 if required.is_empty() || !preferred.is_empty() || allowed.len() != 1 {
@@ -697,7 +1275,8 @@ impl Reader<'_, '_> {
                 }
             }
             let duration = activity.duration;
-            self.problem.events.push(Event { id: activity.id.clone(), duration, fixed_time: None, roles });
+            let tracked = self.tracked[e].clone();
+            self.problem.events.push(Event { id: activity.id.clone(), duration, fixed_time: None, roles, tracked });
         }
     }
 
@@ -784,6 +1363,24 @@ pub(super) fn write(file: &str, problem: &Problem, timetable: &Timetable) -> Str
                 escape(day),
                 escape(hour)
             );
+        }
+        if let Some(whole) = event.roles.iter().find_map(|role| role.name.strip_prefix(REAL)) {
+            let real: Vec<String> = (event.roles.iter().zip(&lesson.resources))
+                .filter(|(role, _)| role.name.starts_with(REAL))
+                .filter_map(|(_, room)| {
+                    Some(format!("<Real_Room>{}</Real_Room>", escape(&problem.resources[(*room)?])))
+                })
+                .collect();
+            let _ = writeln!(
+                rooms,
+                "<ConstraintActivityPreferredRoom><Weight_Percentage>100</Weight_Percentage><Activity_Id>{}</Activity_Id>\
+                 <Room>{}</Room><Number_of_Real_Rooms>{}</Number_of_Real_Rooms>{}{end}</ConstraintActivityPreferredRoom>",
+                event.id,
+                escape(whole),
+                real.len(),
+                real.concat()
+            );
+            continue;
         }
         for (role, room) in event.roles.iter().zip(&lesson.resources) {
             if let (None, Some(room)) = (role.fixed, *room) {

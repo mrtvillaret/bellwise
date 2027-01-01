@@ -31,6 +31,17 @@ impl<const W: usize> Mask<W> {
         self.0[time >> 6] >> (time & 63) & 1 == 1
     }
 
+    /// Every time in it, in order.
+    pub fn for_each(&self, mut act: impl FnMut(usize)) {
+        for (w, &word) in self.0.iter().enumerate() {
+            let mut word = word;
+            while word != 0 {
+                act(w * 64 + word.trailing_zeros() as usize);
+                word &= word - 1;
+            }
+        }
+    }
+
     #[inline]
     pub fn meets(&self, other: &Self) -> bool {
         self.0.iter().zip(&other.0).any(|(a, b)| a & b != 0)

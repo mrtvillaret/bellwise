@@ -213,8 +213,8 @@ fn newer_and_older_names_of_fields_mean_the_same() {
 
 #[test]
 fn tells_which_rules_it_does_not_know() {
-    let file = small_fet(&rule("TwoActivitiesGrouped", 100, ""), "");
-    assert_eq!(file.problem.ignored, ["TwoActivitiesGrouped"]);
+    let file = small_fet(&rule("ActivitiesMaxHourlySpan", 100, ""), "");
+    assert_eq!(file.problem.ignored, ["ActivitiesMaxHourlySpan"]);
 }
 
 #[test]

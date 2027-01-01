@@ -183,6 +183,7 @@ fn read_event(
         }
     }
     Ok(Event {
+        tracked: vec![],
         id: attribute(node, "Id")?.to_owned(),
         duration,
         fixed_time: child(node, "Time").map(|time| times.get(reference(time)?)).transpose()?,

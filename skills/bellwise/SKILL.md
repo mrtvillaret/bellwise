@@ -22,6 +22,7 @@ description: Find or improve a school timetable with bellwise. Use when the user
    - `valid: true`: every mandatory rule is met. Give the optional number and what is behind it, from `broken`.
    - `valid: false`: say which mandatory rules are broken. Try more seconds and another `--seed`. If the same rule stays
      broken, the rules probably contradict each other: name the teachers, classes or rooms with the least freedom.
+     For a tight school, `--strict --first` puts all the time into the mandatory rules: give it an hour, not a minute.
 4. Tell the user how to see it: open `result.fet` in FET and generate. FET shows the timetable, checks it and exports it.
 
 Without a file, collect the data first: days and hours, classes, teachers and when they cannot come, and how many lessons

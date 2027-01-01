@@ -57,7 +57,7 @@ foram feitas depois de conhecer essas escolas, então as tabelas acima são a co
 ### Limites
 
 - **Escolas muito apertadas podem ficar sem grade válida.** O resultado diz quais regras foram quebradas. Mais segundos ou outro
-  `--seed` podem ajudar.
+  `--seed` podem ajudar, e `--strict` dedica todo o tempo às regras obrigatórias.
 - **Nem toda regra do FET é conhecida.** Dos 267 exemplos do FET, 209 ficaram fora do teste: eram pequenos demais, não tinham
   regra opcional ou tinham regras que o bellwise não lê. `bellwise info` lista as regras do seu arquivo que ele não conhece, e
   o resultado repete a lista.
@@ -84,6 +84,17 @@ bellwise check arquivo.xml                           # o que quebram as grades g
 
 `--json` imprime o resultado e todas as aulas em JSON. O código de saída é 0 se todas as regras obrigatórias são cumpridas e 1
 se não.
+
+Para uma escola apertada em que não aparece nenhuma grade válida:
+
+```bash
+bellwise solve escola.fet -o resultado.fet -s 3600 --strict --first --progress --keep 5
+bellwise solve escola.fet -o melhor.fet -s 3600 --strict --first --from resultado.fet
+```
+
+`--strict` dedica o tempo às regras obrigatórias, e `--first` para na primeira grade válida. `--progress` escreve quantas
+ainda estão quebradas. `--keep 5` guarda a melhor grade cada vez que ela quebra menos regras, de cinco para baixo. `--from`
+continua a partir da grade de outro arquivo, mesmo que ela quebre regras.
 
 ```python
 import bellwise
@@ -117,6 +128,8 @@ As ferramentas `describe_school` e `solve_timetable` trabalham com arquivos. Há
 3. **Conserto**, se ainda há regra obrigatória quebrada. As aulas em conflito saem da grade e voltam uma por uma, e cada uma
    empurra as que não podem conviver com ela. Uma memória de quem empurrou quem evita andar em círculos, uma ideia do trabalho de
    Tomáš Müller com [horários de universidades](https://www.unitime.org).
+   Com `--strict`, as últimas regras quebradas são consertadas com cadeias de movimentos: cada um quebra uma regra, e o
+   seguinte conserta essa.
 4. **Polimento.** O resto do tempo vai para as regras opcionais.
 
 ## Reproduzir

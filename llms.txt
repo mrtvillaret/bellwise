@@ -21,6 +21,7 @@
 - bellwise does not make a school from nothing. If the person has only a list of teachers and classes, help them to enter it in FET first, or write a small .fet file.
 - The search uses all of its time: 60 seconds is usual, and 10 is enough for a first look.
 - If a mandatory rule stays broken, try more seconds and another seed. If the same rule stays broken every time, the rules may contradict each other: show the person which ones.
+- For a tight school without a valid timetable: `bellwise solve FILE -o OUTPUT --seconds 3600 --strict --first --progress --keep 5`. Go on from a timetable with a few broken rules with `--from OUTPUT`.
 - Do not run other heavy work at the same time.
 
 ## Docs

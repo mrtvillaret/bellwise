@@ -58,7 +58,7 @@ so the tables above are the fair comparison.
 ### Limits
 
 - **Very tight schools can stay without a valid timetable.** Then the result says which rules are broken. More seconds
-  or another `--seed` may help.
+  or another `--seed` may help, and `--strict` puts all the time into the mandatory rules.
 - **Not every rule of FET is known.** Of the 267 examples of FET, 209 were left out of the test: they were too small, had
   no optional rule, or had rules that bellwise does not read. `bellwise info` lists the rules of your file that it does not
   know, and the result repeats them.
@@ -85,6 +85,17 @@ bellwise check archive.xml                        # what the timetables in an XH
 ```
 
 `--json` prints the result and every lesson as JSON. The exit code is 0 if every mandatory rule is met and 1 if not.
+
+For a tight school where no valid timetable is found:
+
+```bash
+bellwise solve school.fet -o result.fet -s 3600 --strict --first --progress --keep 5
+bellwise solve school.fet -o better.fet -s 3600 --strict --first --from result.fet
+```
+
+`--strict` puts the time into the mandatory rules, and `--first` stops at the first valid timetable. `--progress` writes how
+many are still broken. `--keep 5` saves the best timetable each time it breaks fewer rules, from five down. `--from` goes on
+from the timetable of another file, even if it breaks rules.
 
 ```python
 import bellwise
@@ -119,6 +130,8 @@ The tools `describe_school` and `solve_timetable` work on files. There is also [
 3. **Repair**, if a mandatory rule is still broken. The lessons in conflict leave the timetable and come back one by one,
    each pushing out those it cannot live with. A memory of who pushed out whom keeps the search from going in circles, an
    idea from Tomáš Müller's work on [university timetabling](https://www.unitime.org).
+   With `--strict`, the last broken rules are mended with chains of moves: each move breaks a rule, and the next one mends
+   that.
 4. **Polish.** The rest of the time goes to the optional rules.
 
 ## Reproduce

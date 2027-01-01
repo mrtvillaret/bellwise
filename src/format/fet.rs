@@ -751,22 +751,40 @@ impl Reader<'_, '_> {
     }
 }
 
+/// The activities that the file already locks to a time, with its day and hour.
+fn locked_times<'a>(document: &'a roxmltree::Document) -> BTreeSet<(&'a str, &'a str, &'a str)> {
+    (document.descendants())
+        .filter(|node| node.has_tag_name("ConstraintActivityPreferredStartingTime"))
+        .filter(|rule| is_active(rule) && weight(*rule) >= 100.0)
+        .map(|rule| {
+            let (day, hour) = (either(rule, "Preferred_Day", "Day"), either(rule, "Preferred_Hour", "Hour"));
+            (text(rule, "Activity_Id"), day, hour)
+        })
+        .collect()
+}
+
 /// The same file with each time and room as a mandatory rule.
+///
+/// It does not repeat the times that the file already locks, because FET warns about each repeated rule.
 pub(super) fn write(file: &str, problem: &Problem, timetable: &Timetable) -> String {
     let (mut times, mut rooms) = (String::new(), String::new());
     let end = "<Permanently_Locked>false</Permanently_Locked><Active>true</Active><Comments></Comments>";
+    let document = roxmltree::Document::parse(file).ok();
+    let locked = document.as_ref().map(locked_times).unwrap_or_default();
     for lesson in &timetable.lessons {
         let event = &problem.events[lesson.event];
         let Some((day, hour)) = lesson.start.and_then(|t| problem.times[t].split_once('\t')) else { continue };
-        let _ = writeln!(
-            times,
-            "<ConstraintActivityPreferredStartingTime><Weight_Percentage>100</Weight_Percentage>\
-             <Activity_Id>{}</Activity_Id><Preferred_Day>{}</Preferred_Day><Preferred_Hour>{}</Preferred_Hour>\
-             {end}</ConstraintActivityPreferredStartingTime>",
-            event.id,
-            escape(day),
-            escape(hour)
-        );
+        if !locked.contains(&(event.id.as_str(), day, hour)) {
+            let _ = writeln!(
+                times,
+                "<ConstraintActivityPreferredStartingTime><Weight_Percentage>100</Weight_Percentage>\
+                 <Activity_Id>{}</Activity_Id><Preferred_Day>{}</Preferred_Day><Preferred_Hour>{}</Preferred_Hour>\
+                 {end}</ConstraintActivityPreferredStartingTime>",
+                event.id,
+                escape(day),
+                escape(hour)
+            );
+        }
         for (role, room) in event.roles.iter().zip(&lesson.resources) {
             if let (None, Some(room)) = (role.fixed, *room) {
                 let _ = writeln!(

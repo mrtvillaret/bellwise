@@ -89,6 +89,36 @@ fn a_solved_fet_file_has_only_one_timetable_left() {
     assert_eq!(starts(&again), starts(&timetable));
 }
 
+/// FET warns when two rules lock the same activity to the same time.
+#[test]
+fn does_not_repeat_the_times_that_are_already_locked() {
+    let time = |id: u32, weight: u32, active: bool| {
+        let fields = format!(
+            "<Activity_Id>{id}</Activity_Id><Preferred_Day>Mon</Preferred_Day><Preferred_Hour>{id}</Preferred_Hour>"
+        );
+        rule("ActivityPreferredStartingTime", weight, &fields)
+            .replace("<Active>true", if active { "<Active>true" } else { "<Active>false" })
+    };
+    // only the first one is a lock: the others can be broken or do not count
+    let file = small_fet(&(time(1, 100, true) + &time(2, 50, true) + &time(3, 100, false)), "");
+    let locks = |text: &str, id: u32| {
+        let lock = "<ConstraintActivityPreferredStartingTime><Weight_Percentage>100</Weight_Percentage>";
+        text.matches(&format!("{lock}<Activity_Id>{id}</Activity_Id>")).count()
+    };
+    let start =
+        |event, start| Lesson { event, duration: 1, start: Some(start), resources: lesson_resources(&file, event) };
+    let timetable = judge(&file.problem, vec![start(0, 0), start(1, 1), start(2, 2), start(3, 3)]);
+    let text = file.with_timetable(&timetable);
+    assert_eq!([1, 2, 3, 4].map(|id| locks(&text, id)), [1, 1, 2, 1]);
+    // writing the same timetable again adds nothing
+    let again = File::parse(&text).unwrap().with_timetable(&timetable);
+    assert_eq!(again, text);
+}
+
+fn lesson_resources(file: &File, event: usize) -> Vec<Option<usize>> {
+    file.problem.events[event].roles.iter().map(|role| role.fixed).collect()
+}
+
 fn starts(timetable: &Timetable) -> Vec<(usize, Option<usize>)> {
     let mut starts: Vec<_> = timetable.lessons.iter().map(|l| (l.event, l.start)).collect();
     starts.sort_unstable();
